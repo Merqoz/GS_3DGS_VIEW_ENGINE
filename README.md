@@ -7,6 +7,10 @@ scenes with many objects.
 
 ![Viewer showing the demo scene as Gaussian splats](docs/viewer-splats.png)
 
+**Try it in your browser:** <https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/>
+([with the demo scene](https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/?demo)). It needs a browser
+with WebGPU; see [In the browser](#in-the-browser).
+
 ## Status: milestone 1 – the viewer
 
 What works today:
@@ -30,6 +34,7 @@ What works today:
   SH memory is reduced automatically when the GPU runs out of buffer space.
 - **Background loading** with progress, drag and drop, screenshots, and a 1M-splat generated
   terrain for benchmarking.
+- **Runs in the browser too** (WebAssembly + WebGPU), published with GitHub Pages.
 
 ## Quick start
 
@@ -58,21 +63,56 @@ Linux in GitHub Actions (**Actions → CI → Artifacts**), so you can try it wi
 | M | Point cloud while moving |
 | Ctrl+O | Open files (or drop them on the window) |
 
+## In the browser
+
+The same viewer runs as a web page: <https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/>. Drop `.ply`
+or `.splat` files on it, or use **Open…**. The files are read by your browser and stay on your
+computer; nothing is uploaded. Add `?demo` or `?terrain=1000000` to the address to load a test
+scene at start-up.
+
+It needs **WebGPU** (the renderer uses compute shaders, which WebGL lacks): Chrome or Edge 113+
+on Windows, macOS and ChromeOS, Chrome 121+ on Android, Safari 26 (macOS, iOS and iPadOS 26),
+and Firefox 141+ on Windows (145+ on Apple-silicon Macs with macOS 26). Browsers on Linux mostly
+still need WebGPU switched on in their flags. If the page says WebGPU is missing on Windows, check that hardware acceleration is on in
+the browser settings.
+
+Differences from the desktop app:
+
+- The browser gives the viewer one thread, so sorting and file parsing share it with the UI.
+  The page pauses for a moment while a big file is parsed, and sorting is limited to about half
+  of each frame while you move. On big scenes, **M** (point cloud while moving) keeps it smooth.
+- Files up to 1.5 GB (the browser's memory limit for WebAssembly is 4 GB, and the file and the
+  parsed scene are both held in it). Use the desktop app for bigger scenes.
+- No screenshot button yet.
+
+To build and serve it locally:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install --locked trunk
+cd crates/gs-viewer && trunk serve --release --open
+```
+
+The [Pages workflow](.github/workflows/pages.yml) builds the site on every pull request and
+publishes it on every push to `main`. One-time setup in the repository: **Settings → Pages →
+Build and deployment → Source: GitHub Actions**.
+
 ## How it works
 
 ```
 crates/
   gs-core     data model, PLY/.splat loaders, scene objects, depth sort (CPU, no GPU code)
   gs-render   wgpu renderer + WGSL shaders, headless rendering for tests and tools
-  gs-viewer   the desktop app (eframe/egui)
+  gs-viewer   the app (eframe/egui), for the desktop and the browser
 ```
 
 Every frame:
 
-1. **Sort** (background thread): all visible objects are sorted together, back to front, with a
-   counting sort on 16-bit keys taken from the float bits of the depth. That gives fine
-   precision up close and still covers kilometres of background. A million splats takes about
-   15 ms on a laptop CPU, and the UI never waits for it.
+1. **Sort** (background thread; in the browser, between frames): all visible objects are sorted
+   together, back to front, with a counting sort on 16-bit keys taken from the float bits of the
+   depth. That gives fine precision up close and still covers kilometres of background. A
+   million splats takes about 15 ms on a laptop CPU, and on the desktop the UI never waits for
+   it.
 2. **Preprocess** (compute shader, one thread per splat): culling, EWA projection of each 3D
    Gaussian to a screen ellipse, de-spike, and spherical-harmonics colour (in the object's own
    frame, so rotated objects stay correct). Doing this once per splat instead of once per quad
@@ -112,8 +152,8 @@ cargo run --release -p gs-render --example snapshot -- --input scene.ply --out s
 2. GPU radix sort and compaction; time the GPU per stage
 3. Offline baker: LoD tree per object, spatial chunks, compressed streamable scene format;
    one splat budget shared by all objects; streaming into a GPU page pool
-4. Web build (WASM + WebGPU) on GitHub Pages; SPZ, SuperSplat compressed PLY / SOG and glTF
-   `KHR_gaussian_splatting` import
+4. ~~Web build (WASM + WebGPU) on GitHub Pages~~ (done early); SPZ, SuperSplat compressed PLY /
+   SOG and glTF `KHR_gaussian_splatting` import
 5. Editing (crop box, lasso, export) and LAS/LAZ point clouds
 
 ## License

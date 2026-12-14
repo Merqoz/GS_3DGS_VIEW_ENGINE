@@ -113,6 +113,8 @@ struct Targets {
     view_srgb: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     screen_bg: wgpu::BindGroup,
+    // Read by `capture_rgba8`, which browsers can't run (it blocks).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     capture_bg: wgpu::BindGroup,
 }
 
@@ -851,6 +853,8 @@ impl Renderer {
     }
 
     /// Reads the last frame back as tightly packed RGBA8 (sRGB) pixels.
+    /// Blocks until the GPU is done, so it is native-only.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_rgba8(&mut self, settings: &RenderSettings) -> Option<(u32, u32, Vec<u8>)> {
         let [w, h] = self.targets.as_ref()?.size;
         let pipeline = self.resolve_pipeline(COLOR_FORMAT);

@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<!--
+    The browser build of gs-viewer. `trunk build --release` (run in this
+    folder) compiles the crate to WebAssembly and writes the site to dist/.
+    The GitHub Pages workflow (.github/workflows/pages.yml) does the same.
+-->
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <meta name="description" content="Viewer for 3D Gaussian splats and point clouds, written in Rust (WebGPU)" />
+    <title>GS 3DGS View Engine</title>
+
+    <link data-trunk rel="rust" data-bin="gs-viewer" />
+
+    <style>
+        html {
+            /* Let egui handle pinch and double-tap instead of the browser. */
+            touch-action: manipulation;
+        }
+
+        html,
+        body {
+            overflow: hidden;
+            margin: 0 !important;
+            padding: 0 !important;
+            height: 100%;
+            width: 100%;
+            background: #0f0f12;
+        }
+
+        canvas {
+            display: block;
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+
+        .centered {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            max-width: 34em;
+            color: #e6e6e6;
+            font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+            font-size: 17px;
+            line-height: 1.45;
+            text-align: center;
+        }
+
+        .centered pre {
+            white-space: pre-wrap;
+            text-align: left;
+            font-size: 13px;
+            color: #b8b8b8;
+        }
+
+        .spinner {
+            display: inline-block;
+            width: 28px;
+            height: 28px;
+            margin-top: 6px;
+            border: 3px solid #e6e6e6;
+            border-color: #e6e6e6 transparent #e6e6e6 transparent;
+            border-radius: 50%;
+            animation: spin 1.1s linear infinite;
+        }
+
+        @keyframes spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
+    </style>
+</head>
+
+<body>
+    <canvas id="the_canvas_id"></canvas>
+    <div class="centered" id="loading_text">
+        <p>Loading the viewer…</p>
+        <div class="spinner"></div>
+    </div>
+    <noscript>
+        <div class="centered">This viewer needs JavaScript and WebGPU.</div>
+    </noscript>
+</body>
+
+</html>

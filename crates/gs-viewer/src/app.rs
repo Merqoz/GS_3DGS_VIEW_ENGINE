@@ -2,11 +2,13 @@
 //! "point cloud while moving" switch.
 
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Receiver};
+
+use web_time::{Duration, Instant};
 
 use eframe::{egui, egui_wgpu, wgpu};
 use glam::Vec3;
@@ -40,12 +42,53 @@ impl egui_wgpu::CallbackTrait for ResolveCallback {
 
 type LoadFn = Box<dyn FnOnce(&dyn Fn(f32)) -> Result<SplatCloud, String> + Send>;
 
-/// A file being loaded (or a scene being generated) on a background thread.
+/// A file being loaded (or a scene being generated).
 struct LoadJob {
     name: String,
     up_axis: UpAxis,
     progress: Arc<AtomicU32>,
-    rx: Receiver<Result<SplatCloud, String>>,
+    state: LoadState,
+}
+
+enum LoadState {
+    /// Running on a background thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    Running(Receiver<Result<SplatCloud, String>>),
+    /// The browser has no threads here: the job runs on the main thread, once
+    /// a frame showing its progress bar is on screen.
+    #[cfg(target_arch = "wasm32")]
+    Queued {
+        job: Option<LoadFn>,
+        frames_waited: u32,
+    },
+}
+
+impl LoadJob {
+    /// The result, once the job has finished.
+    fn poll(&mut self) -> Option<Result<SplatCloud, String>> {
+        match &mut self.state {
+            #[cfg(not(target_arch = "wasm32"))]
+            LoadState::Running(rx) => match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(format!("{}: loading failed unexpectedly", self.name)))
+                }
+            },
+            #[cfg(target_arch = "wasm32")]
+            LoadState::Queued { job, frames_waited } => {
+                *frames_waited += 1;
+                if *frames_waited < 2 {
+                    return None;
+                }
+                let job = job.take()?;
+                let progress = self.progress.clone();
+                Some(job(&move |v: f32| {
+                    progress.store((v.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed)
+                }))
+            }
+        }
+    }
 }
 
 /// Everything the draw order depends on. When this changes, a new sort is needed.
@@ -102,6 +145,15 @@ pub struct ViewerApp {
     frame_times: VecDeque<f32>,
     last_frame: Instant,
     continuous: bool,
+
+    /// Files the browser has read (chooser or drop), waiting to be parsed.
+    #[cfg(target_arch = "wasm32")]
+    incoming: (
+        mpsc::Sender<crate::web::Incoming>,
+        Receiver<crate::web::Incoming>,
+    ),
+    #[cfg(target_arch = "wasm32")]
+    file_picker: Option<crate::web::FilePicker>,
 }
 
 impl ViewerApp {
@@ -111,15 +163,25 @@ impl ViewerApp {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("the wgpu renderer is not available"))?;
         let info = rs.adapter.get_info();
-        log::info!("GPU: {} ({:?})", info.name, info.backend);
+        // Browsers usually keep the GPU's name to themselves.
+        let adapter = if info.name.is_empty() {
+            format!("{:?} (the browser hides the GPU name)", info.backend)
+        } else {
+            format!("{} ({:?})", info.name, info.backend)
+        };
+        log::info!("GPU: {adapter}");
 
         let ctx = cc.egui_ctx.clone();
         let sorter = SortWorker::spawn(move || ctx.request_repaint());
+        #[cfg(target_arch = "wasm32")]
+        let incoming = mpsc::channel();
+        #[cfg(target_arch = "wasm32")]
+        let file_picker = crate::web::FilePicker::new(cc.egui_ctx.clone(), incoming.0.clone());
 
         let mut app = Self {
             renderer: Renderer::new(&rs.device, &rs.queue),
             target_format: rs.target_format,
-            adapter: format!("{} ({:?})", info.name, info.backend),
+            adapter,
             objects: Vec::new(),
             next_id: 1,
             selected: None,
@@ -152,9 +214,14 @@ impl ViewerApp {
             frame_times: VecDeque::new(),
             last_frame: Instant::now(),
             continuous: false,
+            #[cfg(target_arch = "wasm32")]
+            incoming,
+            #[cfg(target_arch = "wasm32")]
+            file_picker,
         };
         for item in start {
             match item {
+                #[cfg(not(target_arch = "wasm32"))]
                 StartItem::File(f) => app.load_file(&cc.egui_ctx, f),
                 StartItem::Demo => app.load_demo(&cc.egui_ctx),
                 StartItem::Terrain(n) => app.load_terrain(&cc.egui_ctx, n),
@@ -185,26 +252,39 @@ impl ViewerApp {
 
     fn start_job(&mut self, ctx: &egui::Context, name: String, up_axis: UpAxis, job: LoadFn) {
         let progress = Arc::new(AtomicU32::new(0));
-        let (tx, rx) = mpsc::channel();
-        let p = progress.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let report = |v: f32| {
-                p.store((v.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        let state = {
+            let (tx, rx) = mpsc::channel();
+            let p = progress.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let report = |v: f32| {
+                    p.store((v.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+                    ctx.request_repaint();
+                };
+                let result = job(&report);
+                let _ = tx.send(result);
                 ctx.request_repaint();
-            };
-            let result = job(&report);
-            let _ = tx.send(result);
+            });
+            LoadState::Running(rx)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let state = {
             ctx.request_repaint();
-        });
+            LoadState::Queued {
+                job: Some(job),
+                frames_waited: 0,
+            }
+        };
         self.loads.push(LoadJob {
             name,
             up_axis,
             progress,
-            rx,
+            state,
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         let name = path
             .file_name()
@@ -220,6 +300,22 @@ impl ViewerApp {
         );
     }
 
+    /// Parses a file the browser has read.
+    #[cfg(target_arch = "wasm32")]
+    fn load_bytes(&mut self, ctx: &egui::Context, name: String, bytes: Vec<u8>) {
+        let file_name = name.clone();
+        self.start_job(
+            ctx,
+            name,
+            UpAxis::NegY,
+            Box::new(move |progress| {
+                gs_core::load_bytes(&file_name, &bytes, progress)
+                    .map_err(|e| format!("{file_name}: {e}"))
+            }),
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_dialog(&mut self, ctx: &egui::Context) {
         if let Some(paths) = rfd::FileDialog::new()
             .add_filter("Splats and point clouds", &["ply", "splat"])
@@ -232,25 +328,39 @@ impl ViewerApp {
         }
     }
 
-    fn poll_loads(&mut self) {
+    /// Opens the browser's file chooser; the files arrive in `incoming`.
+    #[cfg(target_arch = "wasm32")]
+    fn open_dialog(&mut self, _ctx: &egui::Context) {
+        match &self.file_picker {
+            Some(picker) => picker.open(),
+            None => self.message("the browser's file chooser is not available".into()),
+        }
+    }
+
+    fn poll_loads(&mut self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        while let Ok((name, bytes)) = self.incoming.1.try_recv() {
+            match bytes {
+                Ok(bytes) => self.load_bytes(ctx, name, bytes),
+                Err(e) => self.message(format!("{name}: {e}")),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = ctx;
+
         let mut i = 0;
         while i < self.loads.len() {
-            match self.loads[i].rx.try_recv() {
-                Ok(result) => {
-                    let job = self.loads.remove(i);
-                    match result {
-                        Ok(cloud) if cloud.is_empty() => {
-                            self.message(format!("{}: the file contains no splats", job.name))
-                        }
-                        Ok(cloud) => self.add_object(job.name, job.up_axis, cloud),
-                        Err(e) => self.message(e),
-                    }
+            let Some(result) = self.loads[i].poll() else {
+                i += 1;
+                continue;
+            };
+            let job = self.loads.remove(i);
+            match result {
+                Ok(cloud) if cloud.is_empty() => {
+                    self.message(format!("{}: the file contains no splats", job.name))
                 }
-                Err(TryRecvError::Empty) => i += 1,
-                Err(TryRecvError::Disconnected) => {
-                    let job = self.loads.remove(i);
-                    self.message(format!("{}: loading failed unexpectedly", job.name));
-                }
+                Ok(cloud) => self.add_object(job.name, job.up_axis, cloud),
+                Err(e) => self.message(e),
             }
         }
     }
@@ -285,6 +395,7 @@ impl ViewerApp {
         self.camera.frame_bounds(&b);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn save_screenshot(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("PNG image", &["png"])
@@ -421,15 +532,12 @@ impl ViewerApp {
             self.motion.enabled = !self.motion.enabled;
         }
 
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        });
-        for p in dropped {
-            self.load_file(ctx, p);
+        let dropped: Vec<egui::DroppedFileHandle> = ctx.input(|i| i.raw.dropped_files.clone());
+        for f in dropped {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.load_file(ctx, f.path().to_path_buf());
+            #[cfg(target_arch = "wasm32")]
+            crate::web::read_dropped(&f, ctx, &self.incoming.0);
         }
     }
 
@@ -933,6 +1041,7 @@ impl ViewerApp {
                 self.settings.background = c.map(|v| v as f32 / 255.0);
             }
         });
+        #[cfg(not(target_arch = "wasm32"))]
         if ui.button("Save screenshot…").clicked() {
             self.save_screenshot();
         }
@@ -1016,8 +1125,8 @@ impl eframe::App for ViewerApp {
             self.frame_times.clear();
         }
 
-        self.poll_loads();
         let ctx = ui.ctx().clone();
+        self.poll_loads(&ctx);
         self.handle_shortcuts(&ctx);
 
         egui::Panel::left("controls")
@@ -1042,6 +1151,7 @@ fn fmt_count(n: usize) -> String {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> anyhow::Result<()> {
     let file = std::fs::File::create(path)?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);

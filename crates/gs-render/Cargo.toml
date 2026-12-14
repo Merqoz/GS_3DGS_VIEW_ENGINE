@@ -14,6 +14,9 @@ bytemuck.workspace = true
 half.workspace = true
 log.workspace = true
 thiserror.workspace = true
+
+# Blocking helpers for headless use; browsers can't block.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster.workspace = true
 
 [dev-dependencies]

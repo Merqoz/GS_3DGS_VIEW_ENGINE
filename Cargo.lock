@@ -1009,6 +1009,7 @@ dependencies = [
  "glam",
  "log",
  "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
@@ -1037,9 +1038,14 @@ dependencies = [
  "glam",
  "gs-core",
  "gs-render",
+ "js-sys",
  "log",
  "png",
  "rfd",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
