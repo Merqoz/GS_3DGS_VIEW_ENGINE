@@ -1,0 +1,273 @@
+// Preprocess: one thread per splat. Projects the 3D Gaussian to a 2D screen
+// ellipse (EWA splatting, as in the 3DGS paper), evaluates view-dependent
+// colour and writes the result for the draw pass. Running this once per
+// splat (instead of once per quad corner in the vertex shader, as the Blender
+// addon had to) cuts the per-frame work by 4x and lets us cull early.
+//
+// Splat record (10 u32 words, see pack.rs):
+//   0..2  position xyz (f32)
+//   3     object index (low 16 bits)
+//   4     rotation w, x (f16x2)
+//   5     rotation y, z (f16x2)
+//   6     log scale x, y (f16x2)
+//   7     log scale z, opacity (f16x2)
+//   8     base colour r, g (f16x2)
+//   9     base colour b, unused (f16x2)
+
+struct ObjectGpu {
+    model: mat4x4<f32>,
+    // camera position in object space; w = 1 if the object is visible
+    camera_local: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var<storage, read> splats: array<u32>;
+@group(0) @binding(2) var<storage, read> sh_rest: array<u32>;
+@group(0) @binding(3) var<storage, read> objects: array<ObjectGpu>;
+@group(0) @binding(4) var<storage, read_write> projected: array<Projected>;
+
+const SPLAT_WORDS: u32 = 10u;
+
+const SH_C1: f32 = 0.4886025119029199;
+const SH_C2_0: f32 = 1.0925484305920792;
+const SH_C2_1: f32 = -1.0925484305920792;
+const SH_C2_2: f32 = 0.31539156525252005;
+const SH_C2_3: f32 = -1.0925484305920792;
+const SH_C2_4: f32 = 0.5462742152960396;
+const SH_C3_0: f32 = -0.5900435899266435;
+const SH_C3_1: f32 = 2.890611442640554;
+const SH_C3_2: f32 = -0.4570457994644658;
+const SH_C3_3: f32 = 0.3731763325901154;
+const SH_C3_4: f32 = -0.4570457994644658;
+const SH_C3_5: f32 = 1.445305721320277;
+const SH_C3_6: f32 = -0.5900435899266435;
+
+// Same mixer as gs_core::sort::hash32 (density subsampling must match).
+fn hash32(x_in: u32) -> u32 {
+    var x = x_in;
+    x = x ^ (x >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return x;
+}
+
+// Quaternion (w, x, y, z) to rotation matrix (columns).
+fn quat_to_mat3(q: vec4<f32>) -> mat3x3<f32> {
+    let w = q.x;
+    let x = q.y;
+    let y = q.z;
+    let z = q.w;
+    return mat3x3<f32>(
+        vec3<f32>(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)),
+        vec3<f32>(2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)),
+        vec3<f32>(2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)),
+    );
+}
+
+// View-dependent colour offset from the non-DC coefficients.
+// Layout per splat: coefficient-major, RGB interleaved, f16 pairs.
+fn sh_rest_color(base: u32, degree: u32, dir: vec3<f32>) -> vec3<f32> {
+    var v: array<f32, 46>;
+    var values = 9u;
+    if (degree == 2u) {
+        values = 24u;
+    } else if (degree >= 3u) {
+        values = 45u;
+    }
+    let words = (values + 1u) / 2u;
+    for (var w = 0u; w < words; w = w + 1u) {
+        let p = unpack2x16float(sh_rest[base + w]);
+        v[2u * w] = p.x;
+        v[2u * w + 1u] = p.y;
+    }
+    let x = dir.x;
+    let y = dir.y;
+    let z = dir.z;
+    var c = -SH_C1 * y * vec3<f32>(v[0], v[1], v[2])
+        + SH_C1 * z * vec3<f32>(v[3], v[4], v[5])
+        - SH_C1 * x * vec3<f32>(v[6], v[7], v[8]);
+    if (degree >= 2u) {
+        let xx = x * x;
+        let yy = y * y;
+        let zz = z * z;
+        let xy = x * y;
+        let yz = y * z;
+        let xz = x * z;
+        c = c + SH_C2_0 * xy * vec3<f32>(v[9], v[10], v[11])
+            + SH_C2_1 * yz * vec3<f32>(v[12], v[13], v[14])
+            + SH_C2_2 * (2.0 * zz - xx - yy) * vec3<f32>(v[15], v[16], v[17])
+            + SH_C2_3 * xz * vec3<f32>(v[18], v[19], v[20])
+            + SH_C2_4 * (xx - yy) * vec3<f32>(v[21], v[22], v[23]);
+        if (degree >= 3u) {
+            c = c + SH_C3_0 * y * (3.0 * xx - yy) * vec3<f32>(v[24], v[25], v[26])
+                + SH_C3_1 * xy * z * vec3<f32>(v[27], v[28], v[29])
+                + SH_C3_2 * y * (4.0 * zz - xx - yy) * vec3<f32>(v[30], v[31], v[32])
+                + SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * vec3<f32>(v[33], v[34], v[35])
+                + SH_C3_4 * x * (4.0 * zz - xx - yy) * vec3<f32>(v[36], v[37], v[38])
+                + SH_C3_5 * z * (xx - yy) * vec3<f32>(v[39], v[40], v[41])
+                + SH_C3_6 * x * (xx - 3.0 * yy) * vec3<f32>(v[42], v[43], v[44]);
+        }
+    }
+    return c;
+}
+
+fn write_culled(i: u32) {
+    projected[i] = Projected(vec4<f32>(0.0), vec4<u32>(0u));
+}
+
+@compute @workgroup_size(256)
+fn preprocess(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let i = (wid.y * nwg.x + wid.x) * 256u + lid;
+    if (i >= globals.counts.x) {
+        return;
+    }
+    let flags = globals.counts.w;
+    let b = i * SPLAT_WORDS;
+
+    let obj = objects[splats[b + 3u] & 0xffffu];
+    if (obj.camera_local.w < 0.5) {
+        write_culled(i);
+        return;
+    }
+    let density = globals.style.y;
+    if (density < 1.0 && f32(hash32(i) >> 8u) >= density * 16777216.0) {
+        write_culled(i);
+        return;
+    }
+    let scale_z_opacity = unpack2x16float(splats[b + 7u]);
+    let opacity = scale_z_opacity.y;
+    // No fragment of this splat can pass the opacity cutoff.
+    if (opacity < globals.style.x) {
+        write_culled(i);
+        return;
+    }
+
+    let pos = vec3<f32>(
+        bitcast<f32>(splats[b]),
+        bitcast<f32>(splats[b + 1u]),
+        bitcast<f32>(splats[b + 2u]),
+    );
+    let model_view = globals.view * obj.model;
+    let t4 = model_view * vec4<f32>(pos, 1.0);
+    let t = t4.xyz;
+    let depth = -t.z;
+    if (depth <= globals.misc.y) {
+        write_culled(i);
+        return;
+    }
+    let clip = globals.proj * t4;
+    let ndc = clip.xyz / clip.w;
+
+    // Covariance factor T = W * R * S, so that the view-space covariance is T * T^T.
+    let q01 = unpack2x16float(splats[b + 4u]);
+    let q23 = unpack2x16float(splats[b + 5u]);
+    let rot = quat_to_mat3(normalize(vec4<f32>(q01.x, q01.y, q23.x, q23.y)));
+    let scale_xy = unpack2x16float(splats[b + 6u]);
+    var s = exp(vec3<f32>(scale_xy.x, scale_xy.y, scale_z_opacity.x)) * globals.shape.x;
+    // De-spike: limit each axis to (max stretch x median axis) so needle-shaped
+    // splats become disc-like; surface discs (max ~ median) are untouched.
+    let max_stretch = globals.shape.y;
+    if (max_stretch > 0.0) {
+        let median = max(min(s.x, s.y), min(max(s.x, s.y), s.z));
+        s = min(s, vec3<f32>(median * max_stretch));
+    }
+    let w3 = mat3x3<f32>(model_view[0].xyz, model_view[1].xyz, model_view[2].xyz);
+    let wr = w3 * rot;
+    let tm = mat3x3<f32>(wr[0] * s.x, wr[1] * s.y, wr[2] * s.z);
+
+    // Jacobian of the perspective projection (camera looks down -Z, y up),
+    // in pixels. Clamp x/z and y/z like the reference rasteriser so splats
+    // just outside the frustum do not explode.
+    let inv_z = 1.0 / depth;
+    let tx = clamp(t.x, -globals.focal.z * depth, globals.focal.z * depth);
+    let ty = clamp(t.y, -globals.focal.w * depth, globals.focal.w * depth);
+    let j0 = vec3<f32>(globals.focal.x * inv_z, 0.0, globals.focal.x * tx * inv_z * inv_z);
+    let j1 = vec3<f32>(0.0, globals.focal.y * inv_z, globals.focal.y * ty * inv_z * inv_z);
+    let r0 = vec3<f32>(dot(j0, tm[0]), dot(j0, tm[1]), dot(j0, tm[2]));
+    let r1 = vec3<f32>(dot(j1, tm[0]), dot(j1, tm[1]), dot(j1, tm[2]));
+
+    // 2D covariance [[a, b], [b, c]] plus the 0.3 px low-pass filter.
+    let a0 = dot(r0, r0);
+    let bb = dot(r0, r1);
+    let c0 = dot(r1, r1);
+    let det_orig = a0 * c0 - bb * bb;
+    let a = a0 + 0.3;
+    let c = c0 + 0.3;
+    let det = a * c - bb * bb;
+    if (!(det > 0.0)) {
+        write_culled(i);
+        return;
+    }
+    var alpha = opacity;
+    if (has_flag(flags, FLAG_AA_COMPENSATION)) {
+        alpha = alpha * sqrt(max(det_orig / det, 0.0));
+    }
+
+    // Eigen-decomposition -> ellipse axes.
+    let mid = 0.5 * (a + c);
+    let radius = length(vec2<f32>(0.5 * (a - c), bb));
+    let lambda1 = mid + radius;
+    let lambda2 = max(mid - radius, 0.1);
+    var dir1 = vec2<f32>(1.0, 0.0);
+    if (abs(bb) > 1e-7 * (a + c)) {
+        dir1 = normalize(vec2<f32>(bb, lambda1 - a));
+    } else if (c > a) {
+        dir1 = vec2<f32>(0.0, 1.0);
+    }
+    let dir2 = vec2<f32>(dir1.y, -dir1.x);
+    // Quad half-extent: uv = +/-1 maps to 2*sqrt(2*lambda) px (~2.8 sigma).
+    var r_major = 2.0 * sqrt(2.0 * lambda1);
+    var r_minor = 2.0 * sqrt(2.0 * lambda2);
+    let max_factor = globals.shape.w;
+    if (max_factor > 0.0) {
+        let limit = 2.0 * max_factor * min(1024.0, min(globals.viewport.x, globals.viewport.y));
+        r_major = min(r_major, limit);
+        r_minor = min(r_minor, limit);
+    }
+
+    // Off-screen cull (conservative, using the major radius).
+    let r_ndc = r_major * 2.0 * globals.viewport.zw;
+    if (abs(ndc.x) - r_ndc.x > 1.0 || abs(ndc.y) - r_ndc.y > 1.0) {
+        write_culled(i);
+        return;
+    }
+    var state = 1.0;
+    // PlayCanvas minPixelSize = 2: tiny splats are dropped, not blended, which
+    // keeps distant areas defined instead of mushy.
+    if (has_flag(flags, FLAG_MIN_PIXEL_DISCARD) && r_major < 2.0) {
+        state = 2.0;
+    }
+
+    // Colour: base (0.5 + C0 * dc) plus view-dependent SH, in object space.
+    let c01 = unpack2x16float(splats[b + 8u]);
+    let c2 = unpack2x16float(splats[b + 9u]);
+    var color = vec3<f32>(c01.x, c01.y, c2.x);
+    let degree = globals.counts.y;
+    if (degree > 0u && has_flag(flags, FLAG_USE_SH)) {
+        let dir = normalize(pos - obj.camera_local.xyz);
+        color = color + sh_rest_color(i * globals.counts.z, degree, dir);
+    }
+    color = max(color, vec3<f32>(0.0));
+    if (has_flag(flags, FLAG_LINEAR_OUTPUT)) {
+        color = srgb_to_linear(color);
+    }
+
+    let to_ndc = 2.0 * globals.viewport.zw;
+    let axis1 = dir1 * r_major * to_ndc;
+    let axis2 = dir2 * r_minor * to_ndc;
+    projected[i] = Projected(
+        vec4<f32>(ndc.x, ndc.y, ndc.z, state),
+        vec4<u32>(
+            pack2x16float(axis1),
+            pack2x16float(axis2),
+            pack2x16float(color.rg),
+            pack2x16float(vec2<f32>(color.b, alpha)),
+        ),
+    );
+}

@@ -1,0 +1,21 @@
+[package]
+name = "gs-render"
+description = "wgpu renderer for 3D Gaussian splats and point clouds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+gs-core.workspace = true
+wgpu.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+log.workspace = true
+thiserror.workspace = true
+pollster.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+anyhow.workspace = true
