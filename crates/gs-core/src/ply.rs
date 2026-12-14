@@ -342,9 +342,7 @@ impl Builder {
             // Give points a round footprint a bit larger than half their spacing
             // so surfaces close up in splat mode.
             let s = (self.cloud.estimate_spacing() * 0.6).ln();
-            for ls in &mut self.cloud.log_scales {
-                *ls = [s; 3];
-            }
+            self.cloud.log_scales.fill([s; 3]);
         }
         self.cloud.validate().map_err(malformed)?;
         Ok(self.cloud)

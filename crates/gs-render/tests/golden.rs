@@ -350,7 +350,14 @@ fn defined_mode_drops_sub_two_pixel_splats() {
         128,
         &settings(GaussianMode::Defined, true),
     );
-    let sum = |img: &Image| img.px.chunks_exact(4).map(|p| p[0] as u32).sum::<u32>();
+    let sum = |img: &Image| {
+        img.px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0] as u32)
+            .sum::<u32>()
+    };
     assert!(sum(&soft) > 0, "soft mode draws tiny splats");
     assert_eq!(sum(&defined), 0, "defined mode drops them");
     // ...but the point cloud mode still shows them.

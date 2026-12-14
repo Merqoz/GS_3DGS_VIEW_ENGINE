@@ -38,7 +38,8 @@ pub fn parse_splat(bytes: &[u8], progress: &dyn Fn(f32)) -> Result<SplatCloud, L
         sh_rest: Vec::new(),
     };
     let f = |b: &[u8], i: usize| f32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    for (k, r) in bytes.chunks_exact(RECORD).enumerate() {
+    for (k, r) in bytes.as_chunks::<RECORD>().0.iter().enumerate() {
+        let r: &[u8] = r;
         cloud.positions.push([f(r, 0), f(r, 4), f(r, 8)]);
         cloud
             .log_scales

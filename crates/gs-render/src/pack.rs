@@ -56,8 +56,8 @@ pub fn pack(clouds: &[&SplatCloud], sh_degree: u8) -> Packed {
                 let rest = cloud.sh_rest_of(i);
                 let k = coeffs.min(available);
                 values[..3 * k].copy_from_slice(&rest[..3 * k]);
-                for pair in values.chunks_exact(2) {
-                    sh_out.push(pack2(pair[0], pair[1]));
+                for [a, b] in values.as_chunks::<2>().0 {
+                    sh_out.push(pack2(*a, *b));
                 }
             }
         }
