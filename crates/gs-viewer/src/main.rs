@@ -1,0 +1,84 @@
+//! GS 3DGS View Engine – desktop viewer.
+//!
+//! Usage: `gs-viewer [--demo] [--terrain N] [FILE.ply | FILE.splat]...`
+
+mod app;
+mod camera;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use eframe::{egui, egui_wgpu, wgpu};
+
+/// What to load at startup.
+pub enum StartItem {
+    File(PathBuf),
+    Demo,
+    Terrain(usize),
+}
+
+fn parse_args() -> Vec<StartItem> {
+    let mut items = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            Some("--demo") => items.push(StartItem::Demo),
+            Some("--terrain") => {
+                let n = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(1_000_000);
+                items.push(StartItem::Terrain(n));
+            }
+            Some("--help") | Some("-h") => {
+                println!(
+                    "gs-viewer [--demo] [--terrain N] [FILE.ply | FILE.splat]...\n\n\
+                     --demo        load the built-in test scene\n\
+                     --terrain N   generate an N-splat landscape (performance test)"
+                );
+                std::process::exit(0);
+            }
+            _ => items.push(StartItem::File(PathBuf::from(a))),
+        }
+    }
+    items
+}
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
+    )
+    .init();
+
+    let files = parse_args();
+
+    // Native backends only (Vulkan / Metal / DX12): the renderer needs compute
+    // shaders, which the OpenGL fallback cannot provide. WGPU_BACKEND overrides.
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        setup.instance_descriptor.backends = wgpu::Backends::PRIMARY;
+    }
+    setup.device_descriptor = Arc::new(gs_render::headless::device_descriptor);
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("GS 3DGS View Engine")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([640.0, 400.0])
+            .with_drag_and_drop(true),
+        renderer: eframe::Renderer::Wgpu,
+        depth_buffer: 0,
+        multisampling: 0,
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "GS 3DGS View Engine",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::ViewerApp::new(cc, files)?))),
+    )
+}

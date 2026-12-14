@@ -1,0 +1,22 @@
+[package]
+name = "gs-viewer"
+description = "Desktop viewer for 3D Gaussian splats and point clouds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gs-viewer"
+path = "src/main.rs"
+
+[dependencies]
+gs-core.workspace = true
+gs-render.workspace = true
+eframe.workspace = true
+glam.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
+rfd.workspace = true
+png.workspace = true

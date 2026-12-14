@@ -1,0 +1,12 @@
+[package]
+name = "gs-core"
+description = "Splat data model, file formats (PLY, .splat) and depth sorting for the GS 3DGS view engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true
+log.workspace = true

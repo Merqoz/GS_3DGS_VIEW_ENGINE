@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/gs-core", "crates/gs-render", "crates/gs-viewer"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/Merqoz/GS_3DGS_VIEW_ENGINE"
+
+[workspace.dependencies]
+gs-core = { path = "crates/gs-core" }
+gs-render = { path = "crates/gs-render" }
+
+# Keep wgpu on the same major version that egui-wgpu (via eframe) uses.
+wgpu = "30"
+eframe = { version = "0.38", default-features = false, features = [
+    "wgpu",
+    "default_fonts",
+    "wayland",
+    "x11",
+] }
+glam = { version = "0.34", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+half = "2"
+thiserror = "2"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+pollster = "1"
+rfd = "0.18"
+png = "0.18"
+
+# Loading, sorting and packing millions of splats is too slow without
+# optimisation, so even debug builds optimise a little (dependencies a lot).
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 4
