@@ -27,6 +27,13 @@ What works today:
   size needs from the scene's LOD tree (or by thinning, for plain PLY files), and one budget
   (2.5 million splats by default) is shared by everything in view. Near copies get the detail
   first; copies outside the view cost nothing. *Colour by detail level* shows the choice.
+- **Finest detail up close (streaming):** a Streamed SOG scene loads only the levels that fit
+  *Load SOG scenes up to* (10M splats by default). The finer levels stay in the file and are
+  streamed in, piece by piece (one piece = one leaf of the LOD tree), only for the parts of the
+  object within *Finest detail within* of the camera (a tenth of the object's size by default),
+  nearest first. They go into a fixed GPU pool (*Streaming room*, 2M splats on the desktop) and
+  make room again when you move away. For the Dolores scan this brings the 10M-splat finest level
+  in where you look, without holding all 19.4M splats in memory.
 - **Crop to the main area:** per object, draw only the splats inside a box. Scans usually carry
   a sky dome and stray splats around the site, which add up once an object is repeated.
 - **Display modes:** Gaussian splats, Solid (opaque discs, depth-tested) and Point cloud.
@@ -44,7 +51,9 @@ What works today:
   up by default. Camera clipping fits the scene automatically (reverse-Z, infinite far plane).
   SH memory is reduced automatically when the GPU runs out of buffer space.
 - **Background loading** with progress, drag and drop, screenshots, and a 1M-splat generated
-  terrain for benchmarking. `gs-viewer --copies 500 scene.zip` opens a scene with 500 copies.
+  terrain for benchmarking. `gs-viewer --copies 500 scene.zip` opens a scene with 500 copies;
+  `--view X,Y,Z,DISTANCE,YAW,PITCH` (or `?view=` in the browser) opens it at a viewpoint, as
+  shown and copied under *Camera*.
 - **Runs in the browser too** (WebAssembly + WebGPU), published with GitHub Pages.
 
 ## Quick start
@@ -94,6 +103,9 @@ Differences from the desktop app:
   of each frame while you move. On big scenes, **M** (point cloud while moving) keeps it smooth.
 - Files up to 1.5 GB (the browser's memory limit for WebAssembly is 4 GB, and the file and the
   parsed scene are both held in it). Use the desktop app for bigger scenes.
+- Streaming the finest levels decodes each piece of the file on the page's thread, so the view
+  pauses briefly (about 0.2 s per chunk) while new detail comes in. The desktop app decodes in
+  the background and reads the pieces straight from the file on disk.
 - No screenshot button yet.
 
 To build and serve it locally:
@@ -147,6 +159,15 @@ Every frame:
 Large scenes are split over four storage buffers, so they fit GPUs and browsers that allow only
 128 MB per buffer.
 
+**Streaming** uses the last of those buffers as a pool of 16,384-splat blocks. LOD selection
+asks for a streamed level only at leaves within an object's *finest detail* distance that want
+more detail than the loaded levels have. A worker decodes the chunk files holding those leaves
+(nearest first; on the desktop the archive is read from disk on demand) and copies just the
+wanted leaves into free blocks, with their SH palettes. The pool keeps the nearest wanted pieces
+that fit; anything farther, or no longer wanted, gives its blocks back once the list on screen
+stops drawing it, so a block is never rewritten while it is drawn. Until a piece arrives, its
+leaf draws its finest loaded level.
+
 ## Testing
 
 ```sh
@@ -167,6 +188,8 @@ You can render a PNG without a window, and look into a scene file or time the LO
 
 ```sh
 cargo run --release -p gs-render --example snapshot -- --input scene.zip --copies 500 --crop --out shot.png
+cargo run --release -p gs-render --example snapshot -- --input scene.zip --fine-distance 20 \
+    --eye 3.5,3,4.5 --target 1,2.3,0 --lod-colors --out close.png   # streams the finest level
 cargo run --release -p gs-core --example inspect -- scene.zip
 cargo run --release -p gs-core --example lod_bench -- scene.zip --copies 500
 ```
@@ -177,8 +200,8 @@ cargo run --release -p gs-core --example lod_bench -- scene.zip --copies 500
 2. ~~Many objects: copies (instances), LOD with one splat budget for everything, SOG and
    Streamed SOG import, crop box~~ (this milestone)
 3. GPU radix sort and compaction (the browser sorts on its only thread); time the GPU per stage
-4. Streaming: load the finest LOD levels on demand into a GPU page pool instead of up front;
-   a LOD tree for large PLY files; an offline baker
+4. Streaming: ~~load the finest LOD levels on demand, near the camera, into a GPU block pool~~;
+   decode in a Web Worker in the browser; a LOD tree for large PLY files; an offline baker
 5. ~~Web build (WASM + WebGPU) on GitHub Pages~~; SPZ, SuperSplat compressed PLY and glTF
    `KHR_gaussian_splatting` import
 6. Editing (lasso, export) and LAS/LAZ point clouds

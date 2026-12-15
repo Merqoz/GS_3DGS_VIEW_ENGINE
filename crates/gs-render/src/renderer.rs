@@ -5,6 +5,7 @@ use glam::{DMat4, DVec3, Mat4, Vec3};
 use gs_core::SplatAsset;
 use gs_core::lod::DrawEntry;
 use gs_core::record::{self, SplatRecord};
+use gs_core::stream::{BLOCK, PoolLayout, PoolWrite};
 
 use crate::{DisplayMode, GaussianMode, RenderSettings};
 
@@ -28,6 +29,7 @@ const PROJECTED_BYTES: u64 = 32;
 /// Largest piece written to the GPU at once while uploading assets.
 const UPLOAD_CHUNK: usize = 32 << 20;
 /// Splat records are split over this many storage buffers (see preprocess.wgsl).
+/// With a stream pool, the last page holds the pool and the others the scene.
 const SPLAT_PAGES: usize = 4;
 const RECORD_BYTES: usize = std::mem::size_of::<SplatRecord>();
 
@@ -108,8 +110,30 @@ pub struct SceneInfo {
     pub sh_degree: u8,
     /// Highest SH degree found in the files.
     pub sh_degree_in_files: u8,
-    /// Bytes of asset data (records and SH tables).
+    /// Bytes of asset data (records, SH tables and the stream pool).
     pub gpu_bytes: u64,
+    /// Records the stream pool holds (0 = no pool).
+    pub pool_records: u32,
+}
+
+/// GPU room asked for streamed levels (see `gs_core::stream`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamPoolRequest {
+    /// Records to hold; rounded down to whole blocks and capped by the GPU.
+    pub records: u32,
+    /// SH palettes (one per resident chunk) and rows per palette.
+    pub palette_slots: u32,
+    pub rows_per_palette: u32,
+}
+
+/// Where the stream pool is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamPoolGpu {
+    pub layout: PoolLayout,
+    /// Record index (over all records) of pool block 0.
+    pub record_start: u32,
+    /// SH row (over all rows) of palette slot 0.
+    pub sh_start: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -127,6 +151,7 @@ struct GpuScene {
     sh_buf: wgpu::Buffer,
     /// Per asset: first record and first SH row.
     bases: Vec<[u32; 2]>,
+    pool: Option<StreamPoolGpu>,
 }
 
 /// Buffers sized by the draw list and the instance count (grown on demand).
@@ -422,6 +447,18 @@ impl Renderer {
     /// Uploads the assets that instances will refer to (by position in
     /// `assets`). Replaces the previous scene and forgets the draw list.
     pub fn upload_assets(&mut self, assets: &[&SplatAsset]) -> Result<SceneInfo, UploadError> {
+        self.upload_scene(assets, None)
+    }
+
+    /// Like [`upload_assets`](Self::upload_assets), also making room for
+    /// streamed levels (see [`stream_pool`](Self::stream_pool)). The pool is
+    /// left out if the scene needs all four record pages or the GPU has no
+    /// room for one block.
+    pub fn upload_scene(
+        &mut self,
+        assets: &[&SplatAsset],
+        pool: Option<StreamPoolRequest>,
+    ) -> Result<SceneInfo, UploadError> {
         self.scene = None;
         self.draw = None;
         self.draw_len = 0;
@@ -430,20 +467,33 @@ impl Renderer {
             return Ok(SceneInfo::default());
         }
         let max_binding = self.max_binding();
+        // Record indices stay below 2^31 even in the last page.
         let records_per_page = (max_binding / RECORD_BYTES as u64)
-            .min((u32::MAX / 2) as u64)
+            .min((u32::MAX / 8) as u64)
             .min(self.page_limit.unwrap_or(usize::MAX) as u64)
             .max(1) as usize;
-        if n > records_per_page * SPLAT_PAGES || n > (u32::MAX / 2) as usize {
+        if n > records_per_page * SPLAT_PAGES {
             return Err(UploadError::TooLarge(format!(
                 "{n} splats need {} MB, this GPU can hold {} MB of splats; load less detail",
                 (n * RECORD_BYTES) >> 20,
                 (records_per_page * SPLAT_PAGES * RECORD_BYTES) >> 20
             )));
         }
+        let pool_blocks = match pool {
+            Some(p) if n <= records_per_page * (SPLAT_PAGES - 1) => {
+                (p.records.min(records_per_page as u32) / BLOCK) as usize
+            }
+            Some(_) => {
+                log::warn!("no room for streamed levels: the loaded levels need all record pages");
+                0
+            }
+            None => 0,
+        };
+        let pool = pool.filter(|_| pool_blocks > 0);
 
-        // SH table: every asset's rows at one common degree. Lower the degree
-        // until the table fits the GPU (PLY files have one row per splat).
+        // SH table: every asset's rows at one common degree, then the pool's
+        // palettes. Lower the degree until the table fits the GPU (PLY files
+        // have one row per splat).
         let sh_degree_in_files = assets.iter().map(|a| a.sh_degree).max().unwrap_or(0);
         let rows_of = |a: &SplatAsset| {
             a.sh_rows
@@ -451,7 +501,11 @@ impl Renderer {
                 .checked_div(record::sh_words(a.sh_degree))
                 .unwrap_or(0)
         };
-        let total_rows: usize = assets.iter().map(|a| rows_of(a)).sum();
+        let asset_rows: usize = assets.iter().map(|a| rows_of(a)).sum();
+        let pool_rows = pool.map_or(0, |p| {
+            p.palette_slots as usize * p.rows_per_palette as usize
+        });
+        let total_rows = asset_rows + pool_rows;
         let mut sh_degree = sh_degree_in_files;
         while sh_degree > 0 && (total_rows * record::sh_words(sh_degree) * 4) as u64 > max_binding {
             sh_degree -= 1;
@@ -466,7 +520,11 @@ impl Renderer {
         let device = &self.device;
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let pages: [wgpu::Buffer; SPLAT_PAGES] = std::array::from_fn(|k| {
-            let records = n.saturating_sub(k * records_per_page).min(records_per_page);
+            let records = if pool.is_some() && k == SPLAT_PAGES - 1 {
+                pool_blocks * BLOCK as usize
+            } else {
+                n.saturating_sub(k * records_per_page).min(records_per_page)
+            };
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gs splats"),
                 size: ((records * RECORD_BYTES) as u64).max(16),
@@ -512,12 +570,22 @@ impl Renderer {
             row_at += rows_of(a);
         }
 
+        let pool = pool.map(|p| StreamPoolGpu {
+            layout: PoolLayout {
+                blocks: pool_blocks as u32,
+                palette_slots: if stride > 0 { p.palette_slots } else { 0 },
+                rows_per_palette: p.rows_per_palette,
+            },
+            record_start: ((SPLAT_PAGES - 1) * records_per_page) as u32,
+            sh_start: asset_rows as u32,
+        });
         let info = SceneInfo {
             splats: n as u32,
             assets: assets.len() as u32,
             sh_degree,
             sh_degree_in_files,
             gpu_bytes: pages.iter().map(|p| p.size()).sum::<u64>() + sh_buf.size(),
+            pool_records: (pool_blocks * BLOCK as usize) as u32,
         };
         self.scene = Some(GpuScene {
             info,
@@ -526,8 +594,60 @@ impl Renderer {
             records_per_page: records_per_page as u32,
             sh_buf,
             bases,
+            pool,
         });
         Ok(info)
+    }
+
+    /// The stream pool made by [`upload_scene`](Self::upload_scene), if any.
+    pub fn stream_pool(&self) -> Option<StreamPoolGpu> {
+        self.scene.as_ref().and_then(|s| s.pool)
+    }
+
+    /// First record and first SH row of an uploaded asset.
+    pub fn asset_bases(&self, asset: usize) -> Option<[u32; 2]> {
+        self.scene
+            .as_ref()
+            .and_then(|s| s.bases.get(asset).copied())
+    }
+
+    /// Writes streamed blocks and palettes into the pool.
+    pub fn write_stream(&mut self, writes: &[PoolWrite]) {
+        let Some(scene) = &self.scene else {
+            return;
+        };
+        let Some(pool) = scene.pool else {
+            return;
+        };
+        let page = &scene.pages[SPLAT_PAGES - 1];
+        let stride = scene.sh_stride as usize;
+        for w in writes {
+            match w {
+                PoolWrite::Block { block, records } => {
+                    if *block >= pool.layout.blocks || records.len() > BLOCK as usize {
+                        continue;
+                    }
+                    let offset = *block as u64 * BLOCK as u64 * RECORD_BYTES as u64;
+                    self.queue
+                        .write_buffer(page, offset, bytemuck::cast_slice(records));
+                }
+                PoolWrite::Palette { slot, rows, degree } => {
+                    if stride == 0 || *slot >= pool.layout.palette_slots {
+                        continue;
+                    }
+                    let rows = record::convert_sh_rows(rows, *degree, scene.info.sh_degree);
+                    let max = pool.layout.rows_per_palette as usize * stride;
+                    let rows = &rows[..rows.len().min(max)];
+                    let row = pool.sh_start as usize
+                        + *slot as usize * pool.layout.rows_per_palette as usize;
+                    self.queue.write_buffer(
+                        &scene.sh_buf,
+                        (row * stride * 4) as u64,
+                        bytemuck::cast_slice(rows),
+                    );
+                }
+            }
+        }
     }
 
     /// Removes the scene from the GPU.

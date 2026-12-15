@@ -7,9 +7,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use glam::{Mat4, Quat, Vec3};
 use gs_core::lod::{DrawList, Instance, LodBuilder, LodParams};
+use gs_core::record::NO_SH;
+use gs_core::stream::{BLOCK, PoolWrite};
 use gs_core::{CloudKind, SplatAsset, SplatCloud, UpAxis};
 use gs_render::headless::{self, Headless};
-use gs_render::{DisplayMode, FrameInput, GaussianMode, InstanceInput, RenderSettings, Renderer};
+use gs_render::{
+    DisplayMode, FrameInput, GaussianMode, InstanceInput, RenderSettings, Renderer,
+    StreamPoolRequest,
+};
 
 /// The GPU shared by all tests, plus a lock so they take turns. Software
 /// drivers (lavapipe in CI) have crashed when several test threads created
@@ -243,6 +248,84 @@ fn records_split_over_pages_render_the_same() {
         r.upload_assets(&[&SplatAsset::from_cloud("five", &five)])
             .is_err()
     );
+}
+
+#[test]
+fn streamed_pool_records_render_like_loaded_ones() {
+    let Some(gpu) = gpu() else { return };
+    let k = 0.6;
+    let mut a = Splat::new(Vec3::new(-0.6, 0.0, 0.0), 0.35, Vec3::splat(0.5), 1.0);
+    a.sh1 = [0.0, 0.0, 0.0, k, -k, k, 0.0, 0.0, 0.0];
+    let b = Splat::new(
+        Vec3::new(0.6, 0.2, -0.3),
+        0.35,
+        Vec3::new(0.2, 0.4, 0.9),
+        0.8,
+    );
+    let c = cloud(&[a, b]);
+    let set = settings(GaussianMode::Soft, true);
+    let loaded = render(&gpu, &c, Mat4::IDENTITY, EYE, 96, &set);
+    assert!(loaded.px.iter().any(|&v| v > 40), "scene rendered");
+
+    // The same records again in the stream pool (in the last record page,
+    // with one block per page), their SH rows in palette slot 1.
+    let asset = Arc::new(SplatAsset::from_cloud("test", &c));
+    let mut r = Renderer::new(&gpu.device, &gpu.queue);
+    r.set_page_limit(Some(BLOCK as usize));
+    let request = StreamPoolRequest {
+        records: 4 * BLOCK,
+        palette_slots: 2,
+        rows_per_palette: 4,
+    };
+    let info = r.upload_scene(&[&asset], Some(request)).unwrap();
+    let pool = r.stream_pool().expect("a stream pool");
+    assert_eq!(pool.layout.blocks, 1, "capped at one page");
+    assert_eq!(info.pool_records, BLOCK);
+    assert_eq!(pool.record_start, 3 * BLOCK);
+    let [base, sh_base] = r.asset_bases(0).unwrap();
+    let mut records = asset.records.clone();
+    for rec in &mut records {
+        if rec.sh_row != NO_SH {
+            rec.sh_row += pool.sh_start - sh_base + pool.layout.rows_per_palette;
+        }
+    }
+    r.write_stream(&[
+        PoolWrite::Block { block: 0, records },
+        PoolWrite::Palette {
+            slot: 1,
+            rows: asset.sh_rows.clone(),
+            degree: asset.sh_degree,
+        },
+    ]);
+    let frame = FrameInput::look_at(EYE, Vec3::ZERO, 60.0, [96, 96]);
+    let mut list = DrawList::default();
+    LodBuilder::default().build(
+        std::slice::from_ref(&asset),
+        &[Instance::new(0, Mat4::IDENTITY)],
+        &frame.lod_view(),
+        &LodParams {
+            detail: f32::MAX,
+            budget: u32::MAX,
+            ..Default::default()
+        },
+        &mut list,
+    );
+    let entries: Vec<[u32; 2]> = list
+        .entries
+        .iter()
+        .map(|e| [pool.record_start - base + e[0], e[1]])
+        .collect();
+    r.upload_draw_list(&entries);
+    r.render(
+        &frame,
+        &set,
+        &[InstanceInput {
+            asset: 0,
+            model: Mat4::IDENTITY,
+        }],
+    );
+    let (_w, _h, px) = r.capture_rgba8(&set).unwrap();
+    assert_eq!(loaded.px, px);
 }
 
 #[test]

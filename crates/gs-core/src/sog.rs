@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use glam::Vec3;
 use serde::Deserialize;
@@ -23,6 +24,7 @@ use crate::asset::{LodNode, SplatAsset};
 use crate::cloud::{Aabb, CloudKind, robust_bounds_of};
 use crate::record::{self, NO_SH, SplatRecord};
 use crate::sh::SH_C0;
+use crate::stream::{NO_CHUNK, StreamChunkInfo, StreamInfo};
 
 /// How much of a SOG scene to load.
 #[derive(Clone, Copy, Debug)]
@@ -338,6 +340,23 @@ fn decode_chunk(
     Ok(Chunk { records, palette })
 }
 
+/// Decodes the SOG dataset whose `meta.json` is at `meta_path`: records
+/// (`sh_row` = palette entry or [`NO_SH`]) and palette rows at `sh_degree`.
+pub(crate) fn decode_chunk_file(
+    src: &dyn FileSource,
+    meta_path: &str,
+    sh_degree: u8,
+) -> Result<(Vec<SplatRecord>, Vec<u32>), LoadError> {
+    let meta = parse_meta(&src.read(meta_path)?, meta_path)?;
+    let degree = sh_degree.min(sh_degree_for(&meta, 3));
+    let chunk = decode_chunk(src, dir_of(meta_path), &meta, degree, 0)?;
+    if degree < sh_degree && !chunk.palette.is_empty() {
+        let rows = record::convert_sh_rows(&chunk.palette, degree, sh_degree);
+        return Ok((chunk.records, rows));
+    }
+    Ok((chunk.records, chunk.palette))
+}
+
 fn sh_degree_for(meta: &Meta, max: u8) -> u8 {
     match &meta.sh_n {
         Some(sh) if sh.count > 0 => (sh.bands.min(3) as u8).min(max),
@@ -377,6 +396,7 @@ pub fn load_single(
         framing_bounds,
         leaves: Vec::new(),
         leaf_span: Vec::new(),
+        stream: None,
     };
     asset.finish();
     asset.validate().map_err(malformed)?;
@@ -452,13 +472,16 @@ fn flatten(
 }
 
 /// Loads a Streamed SOG scene (`index_path` points at its `lod-meta.json`).
+/// Levels that do not fit `opts.max_splats` stay in `source` and can be
+/// streamed later (see `SplatAsset::stream`).
 pub fn load_streamed(
-    src: &dyn FileSource,
+    source: Arc<dyn FileSource>,
     index_path: &str,
     name: &str,
     opts: &SogOptions,
     progress: &dyn Fn(f32),
 ) -> Result<SplatAsset, LoadError> {
+    let src = source.as_ref();
     let root: Value = serde_json::from_slice(&src.read(index_path)?)
         .map_err(|e| malformed(format!("{index_path}: {e}")))?;
     if let Some(v) = root.get("version").and_then(Value::as_u64)
@@ -565,6 +588,10 @@ pub fn load_streamed(
         .map(|(_, m, _)| sh_degree_for(m, max_degree))
         .max()
         .unwrap_or(0);
+    // The finer levels that were left out can be streamed later.
+    let stream = stream_info(
+        &nodes, &totals, finest, &filenames, index_dir, sh_degree, &source,
+    )?;
     let mut sh_base = Vec::with_capacity(chunks.len());
     let mut palette_rows = 0u32;
     for (_, meta, _) in &chunks {
@@ -623,11 +650,75 @@ pub fn load_streamed(
         framing_bounds,
         leaves: Vec::new(),
         leaf_span: Vec::new(),
+        stream,
     };
     asset.finish();
     asset.validate().map_err(malformed)?;
     progress(1.0);
     Ok(asset)
+}
+
+/// Where the runs of the levels finer than `finest` are, per leaf (in
+/// depth-first order, as `SplatAsset::leaves`).
+fn stream_info(
+    nodes: &[ParsedNode],
+    totals: &[u64],
+    finest: usize,
+    filenames: &[String],
+    index_dir: &str,
+    sh_degree: u8,
+    source: &Arc<dyn FileSource>,
+) -> Result<Option<Arc<StreamInfo>>, LoadError> {
+    let levels: Vec<usize> = (0..finest).filter(|&l| totals[l] > 0).collect();
+    if levels.is_empty() {
+        return Ok(None);
+    }
+    let n_leaves = nodes.iter().filter(|n| n.children.is_none()).count();
+    let mut runs = vec![[NO_CHUNK, 0, 0]; n_leaves * levels.len()];
+    let mut chunk_of_file: BTreeMap<u32, (u32, usize)> = BTreeMap::new(); // file -> (chunk, level)
+    for (leaf, node) in nodes.iter().filter(|n| n.children.is_none()).enumerate() {
+        for (slot, &level) in levels.iter().enumerate() {
+            if let Some([file, offset, count]) = node.lods[level] {
+                let next = chunk_of_file.len() as u32;
+                let (chunk, _) = *chunk_of_file.entry(file).or_insert((next, level));
+                runs[leaf * levels.len() + slot] = [chunk, offset, count];
+            }
+        }
+    }
+    let mut chunks = vec![None; chunk_of_file.len()];
+    for (&file, &(chunk, level)) in &chunk_of_file {
+        let rel = filenames
+            .get(file as usize)
+            .ok_or_else(|| malformed(format!("lod-meta.json: file index {file} out of range")))?;
+        let meta_path = format!("{index_dir}{rel}");
+        let meta = parse_meta(&source.read(&meta_path)?, &meta_path)?;
+        chunks[chunk as usize] = Some(StreamChunkInfo {
+            meta_path,
+            level: level as u8,
+            count: meta.count as u32,
+            palette_rows: if sh_degree > 0 {
+                meta.sh_n.as_ref().map_or(0, |s| s.count as u32)
+            } else {
+                0
+            },
+        });
+    }
+    let chunks: Vec<StreamChunkInfo> = chunks.into_iter().flatten().collect();
+    if runs
+        .iter()
+        .any(|r| r[0] != NO_CHUNK && (r[1] + r[2]) > chunks[r[0] as usize].count)
+    {
+        return Err(malformed("lod-meta.json: a run is outside its chunk"));
+    }
+    let max_palette_rows = chunks.iter().map(|c| c.palette_rows).max().unwrap_or(0);
+    Ok(Some(Arc::new(StreamInfo {
+        levels: levels.iter().map(|&l| l as u8).collect(),
+        chunks,
+        runs,
+        sh_degree,
+        max_palette_rows,
+        source: source.clone(),
+    })))
 }
 
 /// Runs `work(k)` for `k in 0..n` (on several threads where available) and
@@ -691,13 +782,36 @@ fn for_each_parallel<T: Send>(
 /// (a `.sog` bundle, or a zipped folder with `lod-meta.json` or `meta.json`).
 pub fn load_zip(
     name: &str,
-    bytes: &[u8],
+    bytes: Arc<Vec<u8>>,
     opts: &SogOptions,
     progress: &dyn Fn(f32),
 ) -> Result<SplatAsset, LoadError> {
-    let zip = ZipSource::new(bytes)?;
+    load_zip_source(name, ZipSource::from_bytes(bytes)?, opts, progress)
+}
+
+/// Like [`load_zip`] for an archive on disk; streamed levels are read from
+/// the file when needed, so the archive is never held in memory.
+pub fn load_zip_path(
+    path: &Path,
+    opts: &SogOptions,
+    progress: &dyn Fn(f32),
+) -> Result<SplatAsset, LoadError> {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scene")
+        .to_string();
+    load_zip_source(&name, ZipSource::open(path)?, opts, progress)
+}
+
+fn load_zip_source(
+    name: &str,
+    zip: ZipSource,
+    opts: &SogOptions,
+    progress: &dyn Fn(f32),
+) -> Result<SplatAsset, LoadError> {
     if let Some(index) = zip.find("lod-meta.json") {
-        load_streamed(&zip, &index, name, opts, progress)
+        load_streamed(Arc::new(zip), &index, name, opts, progress)
     } else if let Some(meta) = zip.find("meta.json") {
         load_single(&zip, &meta, name, opts, progress)
     } else {
@@ -726,7 +840,7 @@ pub fn load_dir(
         .to_string();
     let src = DirSource { root };
     if file.eq_ignore_ascii_case("lod-meta.json") {
-        load_streamed(&src, &file, &name, opts, progress)
+        load_streamed(Arc::new(src), &file, &name, opts, progress)
     } else {
         load_single(&src, &file, &name, opts, progress)
     }
@@ -828,7 +942,7 @@ mod tests {
     #[test]
     fn single_sog_decodes_per_the_spec() {
         let zip = zip_of(&tiny_sog(""));
-        let a = load_zip("tiny", &zip, &SogOptions::default(), &|_| {}).unwrap();
+        let a = load_zip("tiny", Arc::new(zip), &SogOptions::default(), &|_| {}).unwrap();
         assert_eq!(a.len(), 3);
         assert_eq!(a.sh_degree, 1);
         let e1 = std::f32::consts::E - 1.0;
@@ -880,7 +994,8 @@ mod tests {
         });
         files.push(("lod-meta.json".into(), serde_json::to_vec(&lod).unwrap()));
         let zip = zip_of(&files);
-        let a = load_zip("scene", &zip, &SogOptions::default(), &|_| {}).unwrap();
+        let zip = Arc::new(zip);
+        let a = load_zip("scene", zip.clone(), &SogOptions::default(), &|_| {}).unwrap();
         assert_eq!(a.levels, vec![0, 1]);
         assert_eq!(a.level_sizes(), vec![3, 2]);
         assert_eq!(a.nodes.len(), 3);
@@ -900,9 +1015,81 @@ mod tests {
             max_splats: 2,
             ..Default::default()
         };
-        let a = load_zip("scene", &zip, &opts, &|_| {}).unwrap();
+        let a = load_zip("scene", zip.clone(), &opts, &|_| {}).unwrap();
         assert_eq!(a.levels, vec![1]);
         assert_eq!(a.skipped_levels, vec![0]);
         assert_eq!(a.range(0, 0), [0, 2]);
+        // The skipped level can be streamed, leaf by leaf.
+        let stream = a.stream.clone().expect("level 0 is streamable");
+        assert_eq!(stream.levels, vec![0]);
+        assert_eq!(stream.chunks.len(), 1);
+        assert_eq!(stream.run(0, 0), Some([0, 0, 2]));
+        assert_eq!(stream.run(1, 0), Some([0, 2, 1]));
+        let chunk = stream.decode_chunk(0).unwrap();
+        assert_eq!(chunk.records.len(), 3);
+        assert_eq!(chunk.palette.len(), 2 * record::sh_words(1));
+        // Same splats as the fully loaded level 0 (records 0..2 = leaf A).
+        let full = load_zip("scene", zip.clone(), &SogOptions::default(), &|_| {}).unwrap();
+        let key = |r: &SplatRecord| r.pos.map(f32::to_bits);
+        let mut streamed: Vec<_> = chunk.records[0..2].iter().map(key).collect();
+        let mut loaded: Vec<_> = full.records[0..2].iter().map(key).collect();
+        streamed.sort_unstable();
+        loaded.sort_unstable();
+        assert_eq!(streamed, loaded);
+
+        // A streamer decodes the chunk on its worker and fills the pool.
+        use crate::stream::{AssetPoolBases, PoolLayout, PoolWrite, Streamer, Wanted};
+        let a = Arc::new(a);
+        let layout = PoolLayout {
+            blocks: 2,
+            palette_slots: 1,
+            rows_per_palette: 2,
+        };
+        let bases = vec![AssetPoolBases {
+            records: 1000,
+            sh_rows: 50,
+        }];
+        let mut streamer = Streamer::new(layout, vec![a.clone()], bases, 1, || {});
+        let want = |leaf| Wanted {
+            asset: 0,
+            leaf,
+            slot: 0,
+            distance: 1.0,
+            drawn: false,
+        };
+        streamer.plan(&[want(0), want(1)]);
+        let mut writes = Vec::new();
+        let start = web_time::Instant::now();
+        while streamer.is_busy() {
+            writes.extend(streamer.update());
+            assert!(start.elapsed().as_secs() < 10, "decode timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(streamer.stats().pool.runs, 2);
+        assert_eq!(streamer.stats().chunks_decoded, 1);
+        let blocks = writes
+            .iter()
+            .filter(|w| matches!(w, PoolWrite::Block { .. }))
+            .count();
+        assert_eq!(blocks, 2);
+        assert!(
+            writes
+                .iter()
+                .any(|w| matches!(w, PoolWrite::Palette { slot: 0, .. }))
+        );
+        let views = streamer.views();
+        let view = views[0].as_ref().unwrap();
+        assert_eq!(view.pool_base, 1000);
+        let run = view.resident(0, 0).unwrap();
+        assert_eq!(run.records.len(), 2);
+        // SH rows point into palette slot 0 (rows 50 and 51 of the asset).
+        assert!(
+            run.records
+                .iter()
+                .all(|r| r.sh_row == NO_SH || (50..52).contains(&r.sh_row))
+        );
+        // Asking again: everything is resident, nothing to decode.
+        streamer.plan(&[want(0), want(1)]);
+        assert!(!streamer.is_busy());
     }
 }

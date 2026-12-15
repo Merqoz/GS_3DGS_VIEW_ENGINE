@@ -14,6 +14,11 @@
 //! fits the splat budget, so the budget goes where it is most visible. The
 //! chosen splats become a list of `(record, instance)` entries, sorted back to
 //! front with a counting sort on 16-bit depth keys.
+//!
+//! Levels finer than the loaded ones can be streamed (`crate::stream`): a leaf
+//! within an instance's `fine_distance` of the camera that wants more detail
+//! than its finest loaded level asks for a streamed level ([`DrawList::wanted`])
+//! and draws it once it is resident, the loaded level until then.
 
 use std::sync::Arc;
 
@@ -21,10 +26,12 @@ use glam::{Mat4, Vec3, Vec4, Vec4Swizzles};
 
 use crate::asset::SplatAsset;
 use crate::cloud::Aabb;
+use crate::record::SplatRecord;
+use crate::stream::{BLOCK, StreamView, Wanted};
 
 /// One splat to draw: `[record index in its asset, tag]`, where the tag packs
 /// the instance (bits 0–15), a size boost code (16–23, see [`boost_of`]) and
-/// the LOD level slot (24–31, finest = 0).
+/// the LOD level as numbered in the file (24–31, finest = 0).
 pub type DrawEntry = [u32; 2];
 
 /// Instances addressable by a [`DrawEntry`].
@@ -60,6 +67,9 @@ pub struct Instance {
     pub model: Mat4,
     /// Only splats inside this box (asset space) are drawn.
     pub crop: Option<Aabb>,
+    /// Streamed (finer) levels are used only for the parts of the asset
+    /// within this distance of the camera, in world units (0 = never).
+    pub fine_distance: f32,
 }
 
 impl Instance {
@@ -68,6 +78,7 @@ impl Instance {
             asset,
             model,
             crop: None,
+            fine_distance: 0.0,
         }
     }
 }
@@ -128,10 +139,17 @@ pub struct LodStats {
     pub nodes: u32,
     /// The detail value used after fitting the budget.
     pub detail: f32,
-    /// Entries per resident level slot (finest first; slots above 7 add to 7).
+    /// Entries per LOD level as numbered in the file (finest first; levels
+    /// above 7 add to 7).
     pub per_level: [u32; 8],
     /// Entries from thinned nodes (below the coarsest level).
     pub thinned: u32,
+    /// Entries from streamed runs.
+    pub streamed: u32,
+    /// Streamed runs wanted (one per leaf and copy), and how many of those
+    /// are not resident yet (drawn from a loaded level meanwhile).
+    pub stream_wanted: u32,
+    pub stream_missing: u32,
 }
 
 /// A finished list.
@@ -139,6 +157,9 @@ pub struct LodStats {
 pub struct DrawList {
     pub entries: Vec<DrawEntry>,
     pub stats: LodStats,
+    /// Every streamed run the list would draw, resident or not (for
+    /// `crate::stream::StreamPool::plan`).
+    pub wanted: Vec<Wanted>,
 }
 
 /// Skip nodes smaller than this on screen (in square pixels).
@@ -153,6 +174,10 @@ struct Prepared {
     near: f32,
     depth_row: Vec4,
     crop: Option<Aabb>,
+    /// Largest asset-to-world scale factor.
+    scale: f32,
+    /// `Instance::fine_distance` in asset units.
+    fine_local: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -163,6 +188,12 @@ struct Pick {
     keep: f32,
     /// The node straddles the crop box: test every splat.
     clip: bool,
+    /// Streamed level slot + 1 when drawn from a streamed run (0: loaded level `slot`).
+    streamed: u32,
+    /// Streamed level slot + 1 when a streamed run is wanted here (0: none).
+    want: u32,
+    /// World distance of the leaf (when `want` is set).
+    distance: f32,
 }
 
 fn overlaps(a: &Aabb, b: &Aabb) -> bool {
@@ -229,24 +260,38 @@ impl LodBuilder {
                 .max(model.y_axis.truncate().length())
                 .max(model.z_axis.truncate().length());
             let mt = model.transpose();
+            let scale = scale.max(1e-12);
             self.prepared.push(Prepared {
                 asset: inst.asset,
                 instance: i as u32,
                 planes: world_planes.map(|p| mt * p),
                 camera: model.inverse().transform_point3(view.camera_position),
-                near: view.near / scale.max(1e-12),
+                near: view.near / scale,
                 depth_row: -(view.view * model).row(2),
                 crop: inst.crop.filter(Aabb::is_valid),
+                scale,
+                fine_local: inst.fine_distance.max(0.0) / scale,
             });
         }
     }
 
     /// Picks nodes and levels for `detail`; returns the estimated splat count.
-    fn select(&mut self, assets: &[Arc<SplatAsset>], focal: f32, detail: f32, density: f32) -> f64 {
+    fn select(
+        &mut self,
+        assets: &[Arc<SplatAsset>],
+        streams: &[Option<StreamView>],
+        focal: f32,
+        detail: f32,
+        density: f32,
+    ) -> f64 {
         self.picks.clear();
         let mut total = 0.0f64;
         for (pi, p) in self.prepared.iter().enumerate() {
             let asset = &assets[p.asset as usize];
+            let stream = match streams.get(p.asset as usize) {
+                Some(Some(s)) if p.fine_local > 0.0 => Some(s),
+                _ => None,
+            };
             let coarsest = asset.levels.len() - 1;
             self.stack.clear();
             self.stack.push(0);
@@ -283,7 +328,32 @@ impl LodBuilder {
                         .unwrap_or(0);
                     (slot, density)
                 };
-                let n = asset.range(ni as usize, slot)[1];
+                let mut n = asset.range(ni as usize, slot)[1];
+                let (mut streamed, mut want, mut distance) = (0, 0, 0.0);
+                // A near leaf that wants more than its finest loaded level:
+                // the coarsest streamed level that is detailed enough (or
+                // the finest), if it is resident.
+                if let Some(sv) = stream
+                    && slot == 0
+                    && (n as f32) < target
+                    && node.children.is_none()
+                    && d <= p.fine_local
+                {
+                    let leaf = asset.leaf_span[ni as usize][0] as usize;
+                    let info = &sv.info;
+                    let s = (0..info.level_count())
+                        .rev()
+                        .find(|&s| info.run_count(leaf, s) as f32 >= target)
+                        .unwrap_or(0);
+                    if info.run_count(leaf, s) > n {
+                        want = s as u32 + 1;
+                        distance = d * p.scale;
+                        if let Some(run) = sv.resident(leaf, s) {
+                            streamed = want;
+                            n = run.records.len() as u32;
+                        }
+                    }
+                }
                 if n == 0 {
                     continue;
                 }
@@ -294,6 +364,9 @@ impl LodBuilder {
                     slot: slot as u32,
                     keep: keep.min(1.0),
                     clip,
+                    streamed,
+                    want,
+                    distance,
                 });
             }
         }
@@ -309,7 +382,22 @@ impl LodBuilder {
         params: &LodParams,
         out: &mut DrawList,
     ) {
+        self.build_streamed(assets, &[], instances, view, params, out);
+    }
+
+    /// Like [`build`](Self::build), also drawing the resident streamed runs of
+    /// `streams` (per asset; missing or `None` = nothing streamed).
+    pub fn build_streamed(
+        &mut self,
+        assets: &[Arc<SplatAsset>],
+        streams: &[Option<StreamView>],
+        instances: &[Instance],
+        view: &View,
+        params: &LodParams,
+        out: &mut DrawList,
+    ) {
         out.entries.clear();
+        out.wanted.clear();
         out.stats = LodStats {
             instances: instances.len() as u32,
             ..Default::default()
@@ -325,12 +413,12 @@ impl LodBuilder {
 
         // Largest detail (up to the requested one) that fits the budget.
         let mut detail = params.detail.max(1e-6);
-        if self.select(assets, focal, detail, density) > budget {
+        if self.select(assets, streams, focal, detail, density) > budget {
             let (mut lo, mut hi) = (1e-7f32, detail);
             self.best.clear();
             for _ in 0..18 {
                 let mid = (lo * hi).sqrt();
-                if self.select(assets, focal, mid, density) <= budget {
+                if self.select(assets, streams, focal, mid, density) <= budget {
                     lo = mid;
                     std::mem::swap(&mut self.best, &mut self.picks);
                 } else {
@@ -342,7 +430,7 @@ impl LodBuilder {
             }
             detail = lo;
             if self.best.is_empty() {
-                self.select(assets, focal, detail, density);
+                self.select(assets, streams, focal, detail, density);
             } else {
                 std::mem::swap(&mut self.best, &mut self.picks);
             }
@@ -365,13 +453,30 @@ impl LodBuilder {
             let p = &self.prepared[pick.prepared as usize];
             seen[pick.prepared as usize] = true;
             let asset = &assets[p.asset as usize];
-            let t = tag(p.instance, boost_code(pick.keep), pick.slot);
+            let leaf = || asset.leaf_span[pick.node as usize][0];
+            let stream = streams.get(p.asset as usize).and_then(Option::as_ref);
+            if pick.want > 0 {
+                out.stats.stream_wanted += 1;
+                out.stats.stream_missing += (pick.streamed == 0) as u32;
+                out.wanted.push(Wanted {
+                    asset: p.asset,
+                    leaf: leaf(),
+                    slot: pick.want - 1,
+                    distance: pick.distance,
+                    drawn: pick.streamed > 0,
+                });
+            }
+            let level = match (pick.streamed, stream) {
+                (s, Some(sv)) if s > 0 => sv.info.levels[s as usize - 1],
+                _ => asset.levels[pick.slot as usize],
+            } as u32;
+            let t = tag(p.instance, boost_code(pick.keep), level);
             let row = p.depth_row;
             let crop = if pick.clip { p.crop } else { None };
             let before = target.len();
-            let mut emit = |first: u32, count: u32| {
-                for j in first..first + count {
-                    let r = &asset.records[j as usize];
+            // Records `recs`, drawn as record indices `first..`.
+            let mut emit = |recs: &[SplatRecord], first: u32| {
+                for (j, r) in recs.iter().enumerate() {
                     if params.min_opacity > 0.0 && r.opacity() < params.min_opacity {
                         continue;
                     }
@@ -392,22 +497,50 @@ impl LodBuilder {
                         max_bits = max_bits.max(bits);
                         self.keys.push(bits);
                     }
-                    target.push([j, t]);
+                    target.push([first + j as u32, t]);
                 }
             };
-            if pick.keep >= 1.0 {
+            let prefix = |count: u32| {
+                if pick.keep >= 1.0 {
+                    count
+                } else {
+                    ((count as f32 * pick.keep + 0.5) as u32).min(count)
+                }
+            };
+            let streamed_run = match (pick.streamed, stream) {
+                (s, Some(sv)) if s > 0 => sv
+                    .resident(leaf() as usize, s as usize - 1)
+                    .map(|run| (sv, run)),
+                _ => None,
+            };
+            if let Some((sv, run)) = streamed_run {
+                // Pool blocks: record k of the run is in block blocks[k / BLOCK].
+                let k = prefix(run.records.len() as u32) as usize;
+                for (b, &block) in run.blocks.iter().enumerate() {
+                    let start = b * BLOCK as usize;
+                    if start >= k {
+                        break;
+                    }
+                    let end = (start + BLOCK as usize).min(k);
+                    emit(&run.records[start..end], sv.pool_base + block * BLOCK);
+                }
+                out.stats.streamed += (target.len() - before) as u32;
+            } else if pick.keep >= 1.0 {
                 let [first, count] = asset.range(pick.node as usize, pick.slot as usize);
-                emit(first, count);
+                emit(
+                    &asset.records[first as usize..(first + count) as usize],
+                    first,
+                );
             } else {
                 let [start, end] = asset.leaf_span[pick.node as usize];
                 for &leaf in &asset.leaves[start as usize..end as usize] {
                     let [first, count] = asset.range(leaf as usize, pick.slot as usize);
-                    let k = ((count as f32 * pick.keep + 0.5) as u32).min(count);
-                    emit(first, k);
+                    let k = prefix(count);
+                    emit(&asset.records[first as usize..(first + k) as usize], first);
                 }
             }
             let added = (target.len() - before) as u32;
-            out.stats.per_level[(pick.slot as usize).min(7)] += added;
+            out.stats.per_level[(level as usize).min(7)] += added;
             if pick.keep < 1.0 {
                 out.stats.thinned += added;
             }
@@ -714,6 +847,135 @@ mod tests {
                 .splats,
             0
         );
+    }
+
+    /// One loaded level (file level 1: 10 splats per leaf) and a streamable
+    /// level 0 (100 splats per leaf) whose run for leaf A (x < 0) is resident.
+    fn streamed_asset() -> (Arc<SplatAsset>, StreamView) {
+        use crate::stream::{ResidentRun, StreamChunkInfo, StreamInfo};
+        struct NoFiles;
+        impl crate::archive::FileSource for NoFiles {
+            fn read(&self, path: &str) -> Result<Vec<u8>, crate::LoadError> {
+                Err(crate::LoadError::Malformed(path.into()))
+            }
+        }
+        let splats = |x0: f32, n: usize| -> Vec<SplatRecord> {
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / n as f32;
+                    SplatRecord::new(
+                        [x0 + t, 0.0, (i % 7) as f32 * 0.1],
+                        [1.0, 0.0, 0.0, 0.0],
+                        [-3.0; 3],
+                        0.9,
+                        [0.5; 3],
+                        NO_SH,
+                    )
+                })
+                .collect()
+        };
+        let mut records = splats(-1.0, 10);
+        records.extend(splats(0.0, 10));
+        let b = |x0: f32, x1: f32| Aabb {
+            min: Vec3::new(x0, 0.0, 0.0),
+            max: Vec3::new(x1, 0.1, 0.7),
+        };
+        let info = Arc::new(StreamInfo {
+            levels: vec![0],
+            chunks: vec![StreamChunkInfo {
+                meta_path: "0_0/meta.json".into(),
+                level: 0,
+                count: 200,
+                palette_rows: 0,
+            }],
+            runs: vec![[0, 0, 100], [0, 100, 100]],
+            sh_degree: 0,
+            max_palette_rows: 0,
+            source: Arc::new(NoFiles),
+        });
+        let mut a = SplatAsset {
+            name: "s".into(),
+            kind: CloudKind::Gaussian,
+            records,
+            levels: vec![1],
+            skipped_levels: vec![0],
+            nodes: vec![
+                LodNode::new(b(-1.0, 1.0), Some([1, 2])),
+                LodNode::new(b(-1.0, 0.0), None),
+                LodNode::new(b(0.0, 1.0), None),
+            ],
+            ranges: vec![[0, 20], [0, 10], [10, 10]],
+            stream: Some(info.clone()),
+            ..Default::default()
+        };
+        a.finish();
+        a.validate().unwrap();
+        let run_a = ResidentRun {
+            blocks: vec![3],
+            records: splats(-1.0, 100),
+        };
+        let view = StreamView {
+            info,
+            runs: Arc::new(vec![Some(Arc::new(run_a)), None]),
+            pool_base: 1000,
+        };
+        (Arc::new(a), view)
+    }
+
+    #[test]
+    fn near_leaves_draw_resident_streamed_runs_and_ask_for_missing_ones() {
+        let (asset, stream) = streamed_asset();
+        let assets = vec![asset];
+        let streams = vec![Some(stream)];
+        let view = look_at(Vec3::new(0.0, 3.0, 1.5), Vec3::ZERO, 1000.0);
+        let list = |fine_distance: f32| {
+            let inst = [Instance {
+                fine_distance,
+                ..Instance::new(0, Mat4::IDENTITY)
+            }];
+            let mut out = DrawList::default();
+            LodBuilder::default().build_streamed(
+                &assets,
+                &streams,
+                &inst,
+                &view,
+                &LodParams::default(),
+                &mut out,
+            );
+            out
+        };
+        // Within the distance: leaf A from the pool (level 0), leaf B from
+        // its loaded level while its run is missing.
+        let near = list(100.0);
+        assert_eq!(near.stats.streamed, 100);
+        assert_eq!(near.stats.per_level[0], 100);
+        assert_eq!(near.stats.per_level[1], 10);
+        assert_eq!(
+            (near.stats.stream_wanted, near.stats.stream_missing),
+            (2, 1)
+        );
+        let pool = 1000 + 3 * BLOCK..1000 + 3 * BLOCK + 100;
+        let from_pool = near.entries.iter().filter(|e| pool.contains(&e[0])).count();
+        assert_eq!(from_pool, 100);
+        assert!(
+            near.entries
+                .iter()
+                .all(|e| pool.contains(&e[0]) == (e[1] >> 24 == 0))
+        );
+        let mut wanted: Vec<u32> = near.wanted.iter().map(|w| w.leaf).collect();
+        wanted.sort_unstable();
+        assert_eq!(wanted, vec![0, 1]);
+        assert!(
+            near.wanted
+                .iter()
+                .all(|w| w.distance > 0.0 && w.distance < 4.0)
+        );
+        // Off, or the camera farther than the distance: loaded levels only.
+        for off in [list(0.0), list(0.5)] {
+            assert_eq!(off.stats.splats, 20);
+            assert_eq!(off.stats.streamed, 0);
+            assert!(off.wanted.is_empty());
+        }
     }
 
     #[test]
