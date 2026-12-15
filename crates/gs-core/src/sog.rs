@@ -77,7 +77,11 @@ struct FilesMeta {
 
 #[derive(Deserialize)]
 struct ShNMeta {
+    /// Palette entries and SH bands. Older v2 files leave them out; then
+    /// they come from the centroids image ([`read_meta`]).
+    #[serde(default)]
     count: usize,
+    #[serde(default)]
     bands: u32,
     codebook: Vec<f32>,
     files: Vec<String>,
@@ -85,6 +89,35 @@ struct ShNMeta {
 
 fn malformed(msg: impl Into<String>) -> LoadError {
     LoadError::Malformed(msg.into())
+}
+
+/// Reads and parses a SOG `meta.json`, filling in what older files leave out.
+fn read_meta(src: &dyn FileSource, meta_path: &str) -> Result<Meta, LoadError> {
+    let mut meta = parse_meta(&src.read(meta_path)?, meta_path)?;
+    if let Some(sh) = &mut meta.sh_n
+        && (sh.count == 0 || sh.bands == 0)
+        && let Some(file) = sh.files.first()
+    {
+        // 64 palette entries per row of the centroids image, `coeffs` pixels each.
+        let path = format!("{}{file}", dir_of(meta_path));
+        let bytes = src.read(&path)?;
+        let dec = image_webp::WebPDecoder::new(std::io::Cursor::new(&bytes[..]))
+            .map_err(|e| malformed(format!("{path}: {e}")))?;
+        let (w, h) = dec.dimensions();
+        if sh.bands == 0 {
+            sh.bands = match w {
+                192 => 1,
+                512 => 2,
+                960 => 3,
+                1536 => 4,
+                _ => 0,
+            };
+        }
+        if sh.count == 0 && sh.bands > 0 {
+            sh.count = 64 * h as usize;
+        }
+    }
+    Ok(meta)
 }
 
 fn parse_meta(bytes: &[u8], path: &str) -> Result<Meta, LoadError> {
@@ -223,14 +256,44 @@ struct Chunk {
     palette: Vec<u32>,
 }
 
+/// Decodes several images, on several threads when `parallel` (native).
+fn read_images(
+    src: &dyn FileSource,
+    jobs: &[(String, usize)],
+    parallel: bool,
+) -> Result<Vec<Image>, LoadError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if parallel && jobs.len() > 1 {
+        return std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .iter()
+                .map(|(path, min)| scope.spawn(move || read_image(src, path, *min)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(malformed("decoding an image failed")))
+                })
+                .collect()
+        });
+    }
+    let _ = parallel;
+    jobs.iter()
+        .map(|(path, min)| read_image(src, path, *min))
+        .collect()
+}
+
 /// Decodes the SOG dataset described by `meta` (files relative to `dir`).
-/// Records point at palette rows starting at `sh_row_base`.
+/// Records point at palette rows starting at `sh_row_base`. With `parallel`
+/// (native only), the images and the records are decoded on several threads.
 fn decode_chunk(
     src: &dyn FileSource,
     dir: &str,
     meta: &Meta,
     sh_degree: u8,
     sh_row_base: u32,
+    parallel: bool,
 ) -> Result<Chunk, LoadError> {
     let n = meta.count;
     let version = meta.version.unwrap_or(2);
@@ -240,52 +303,61 @@ fn decode_chunk(
             .map(|f| format!("{dir}{f}"))
             .ok_or_else(|| malformed(format!("{dir}meta.json: no {what} file")))
     };
-    let means_l = read_image(src, &file(&meta.means.files, 0, "means")?, n)?;
-    let means_u = read_image(src, &file(&meta.means.files, 1, "means")?, n)?;
-    let quats = read_image(src, &file(&meta.quats.files, 0, "quats")?, n)?;
-    let scales = read_image(src, &file(&meta.scales.files, 0, "scales")?, n)?;
-    let sh0 = read_image(src, &file(&meta.sh0.files, 0, "sh0")?, n)?;
-
+    let mut jobs = vec![
+        (file(&meta.means.files, 0, "means")?, n),
+        (file(&meta.means.files, 1, "means")?, n),
+        (file(&meta.quats.files, 0, "quats")?, n),
+        (file(&meta.scales.files, 0, "scales")?, n),
+        (file(&meta.sh0.files, 0, "sh0")?, n),
+    ];
     // SH palette and per-splat labels.
+    let mut sh_per_channel = 0;
+    if let (Some(sh), true) = (&meta.sh_n, sh_degree > 0) {
+        sh_per_channel = coeffs_for_bands(sh.bands)
+            .ok_or_else(|| malformed(format!("{dir}meta.json: shN.bands = {}", sh.bands)))?;
+        if sh_per_channel > 0 && sh.count > 0 {
+            jobs.push((file(&sh.files, 0, "shN centroids")?, 0));
+            jobs.push((file(&sh.files, 1, "shN labels")?, n));
+        }
+    }
+    let mut images = read_images(src, &jobs, parallel)?.into_iter();
+    let mut next = || images.next().ok_or_else(|| malformed("missing image"));
+    let (means_l, means_u, quats, scales, sh0) = (next()?, next()?, next()?, next()?, next()?);
+
     let mut palette = Vec::new();
     let mut labels: Option<(Image, usize)> = None;
-    if let (Some(sh), true) = (&meta.sh_n, sh_degree > 0) {
-        let per_channel = coeffs_for_bands(sh.bands)
-            .ok_or_else(|| malformed(format!("{dir}meta.json: shN.bands = {}", sh.bands)))?;
-        if per_channel > 0 && sh.count > 0 {
-            let centroids = read_image(src, &file(&sh.files, 0, "shN centroids")?, 0)?;
-            let rows_needed = sh.count.div_ceil(64);
-            if centroids.width < 64 * per_channel
-                || centroids.rgba.len() < rows_needed * centroids.width * 4
-            {
-                return Err(malformed(format!(
-                    "{dir}: shN centroids image is too small"
-                )));
-            }
-            let keep = per_channel.min(15);
-            let mut values = vec![0f32; keep * 3];
-            for entry in 0..sh.count {
-                for c in 0..keep {
-                    let u = (entry % 64) * per_channel + c;
-                    let v = entry / 64;
-                    let px = (v * centroids.width + u) * 4;
-                    for ch in 0..3 {
-                        values[c * 3 + ch] = sh.codebook[centroids.rgba[px + ch] as usize];
-                    }
-                }
-                record::push_sh_row(&values, sh_degree, &mut palette);
-            }
-            let label_img = read_image(src, &file(&sh.files, 1, "shN labels")?, n)?;
-            labels = Some((label_img, sh.count));
+    if let (Some(sh), true) = (&meta.sh_n, jobs.len() > 5) {
+        let per_channel = sh_per_channel;
+        let centroids = next()?;
+        let rows_needed = sh.count.div_ceil(64);
+        if centroids.width < 64 * per_channel
+            || centroids.rgba.len() < rows_needed * centroids.width * 4
+        {
+            return Err(malformed(format!(
+                "{dir}: shN centroids image is too small"
+            )));
         }
+        let keep = per_channel.min(15);
+        let mut values = vec![0f32; keep * 3];
+        for entry in 0..sh.count {
+            for c in 0..keep {
+                let u = (entry % 64) * per_channel + c;
+                let v = entry / 64;
+                let px = (v * centroids.width + u) * 4;
+                for ch in 0..3 {
+                    values[c * 3 + ch] = sh.codebook[centroids.rgba[px + ch] as usize];
+                }
+            }
+            record::push_sh_row(&values, sh_degree, &mut palette);
+        }
+        labels = Some((next()?, sh.count));
     }
 
     let mins = meta.means.mins;
     let maxs = meta.means.maxs;
     let cb_scale = &meta.scales.codebook;
     let cb_color = &meta.sh0.codebook;
-    let mut records = Vec::with_capacity(n);
-    for i in 0..n {
+    let decode = |i: usize| {
         let p = i * 4;
         let mut pos = [0f32; 3];
         for (k, out) in pos.iter_mut().enumerate() {
@@ -333,9 +405,31 @@ fn decode_chunk(
             }
             None => NO_SH,
         };
-        records.push(SplatRecord::new(
-            pos, rot, log_scale, opacity, color, sh_row,
-        ));
+        SplatRecord::new(pos, rot, log_scale, opacity, color, sh_row)
+    };
+    let mut records = vec![SplatRecord::default(); n];
+    let threads = if parallel && cfg!(not(target_arch = "wasm32")) {
+        std::thread::available_parallelism().map_or(1, |t| t.get().min(4))
+    } else {
+        1
+    };
+    if threads > 1 && n > 65_536 {
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::scope(|scope| {
+            let part = n.div_ceil(threads);
+            for (k, out) in records.chunks_mut(part).enumerate() {
+                let decode = &decode;
+                scope.spawn(move || {
+                    for (j, r) in out.iter_mut().enumerate() {
+                        *r = decode(k * part + j);
+                    }
+                });
+            }
+        });
+    } else {
+        for (i, r) in records.iter_mut().enumerate() {
+            *r = decode(i);
+        }
     }
     Ok(Chunk { records, palette })
 }
@@ -347,9 +441,9 @@ pub(crate) fn decode_chunk_file(
     meta_path: &str,
     sh_degree: u8,
 ) -> Result<(Vec<SplatRecord>, Vec<u32>), LoadError> {
-    let meta = parse_meta(&src.read(meta_path)?, meta_path)?;
+    let meta = read_meta(src, meta_path)?;
     let degree = sh_degree.min(sh_degree_for(&meta, 3));
-    let chunk = decode_chunk(src, dir_of(meta_path), &meta, degree, 0)?;
+    let chunk = decode_chunk(src, dir_of(meta_path), &meta, degree, 0, true)?;
     if degree < sh_degree && !chunk.palette.is_empty() {
         let rows = record::convert_sh_rows(&chunk.palette, degree, sh_degree);
         return Ok((chunk.records, rows));
@@ -372,10 +466,10 @@ pub fn load_single(
     opts: &SogOptions,
     progress: &dyn Fn(f32),
 ) -> Result<SplatAsset, LoadError> {
-    let meta = parse_meta(&src.read(meta_path)?, meta_path)?;
+    let meta = read_meta(src, meta_path)?;
     progress(0.1);
     let sh_degree = sh_degree_for(&meta, opts.max_sh_degree.min(3));
-    let chunk = decode_chunk(src, dir_of(meta_path), &meta, sh_degree, 0)?;
+    let chunk = decode_chunk(src, dir_of(meta_path), &meta, sh_degree, 0, true)?;
     progress(1.0);
     let n = chunk.records.len();
     let mut bounds = Aabb::EMPTY;
@@ -571,7 +665,7 @@ pub fn load_streamed(
             .get(file as usize)
             .ok_or_else(|| malformed(format!("lod-meta.json: file index {file} out of range")))?;
         let meta_path = format!("{index_dir}{rel}");
-        let meta = parse_meta(&src.read(&meta_path)?, &meta_path)?;
+        let meta = read_meta(src, &meta_path)?;
         if file_runs
             .iter()
             .any(|r| (r[0] + r[2]) as usize > meta.count)
@@ -616,7 +710,7 @@ pub fn load_streamed(
     };
     let decode = |k: usize| {
         let (meta_path, meta, _) = &chunks[k];
-        decode_chunk(src, dir_of(meta_path), meta, sh_degree, sh_base[k])
+        decode_chunk(src, dir_of(meta_path), meta, sh_degree, sh_base[k], false)
     };
     for_each_parallel(
         n_chunks,
@@ -691,7 +785,7 @@ fn stream_info(
             .get(file as usize)
             .ok_or_else(|| malformed(format!("lod-meta.json: file index {file} out of range")))?;
         let meta_path = format!("{index_dir}{rel}");
-        let meta = parse_meta(&source.read(&meta_path)?, &meta_path)?;
+        let meta = read_meta(source.as_ref(), &meta_path)?;
         chunks[chunk as usize] = Some(StreamChunkInfo {
             meta_path,
             level: level as u8,
@@ -1061,7 +1155,7 @@ mod tests {
         let mut writes = Vec::new();
         let start = web_time::Instant::now();
         while streamer.is_busy() {
-            writes.extend(streamer.update());
+            writes.extend(streamer.update(true));
             assert!(start.elapsed().as_secs() < 10, "decode timed out");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

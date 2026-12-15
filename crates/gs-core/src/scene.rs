@@ -116,22 +116,18 @@ pub struct SceneObject {
     /// carry a sky dome and stray splats around the area of interest, which
     /// matter once an object is repeated many times.
     pub crop: Option<Aabb>,
-    /// Streamed SOG scenes: the finer levels that were not loaded are
-    /// streamed in for the parts within this world distance of the camera
-    /// (0 = never). See `crate::stream`.
+    /// Close-up distance in world units (0 = off): parts of the object
+    /// this close to the camera get the detail first (`LodParams::near_priority`),
+    /// and for Streamed SOG scenes the finer levels that were not loaded are
+    /// streamed in there (`crate::stream`).
     pub fine_distance: f32,
 }
 
 impl SceneObject {
     pub fn new(id: u64, name: impl Into<String>, asset: Arc<SplatAsset>) -> Self {
         let local_bounds = asset.framing_bounds;
-        // Streamable assets start with the finest detail within a tenth of
-        // their size.
-        let fine_distance = if asset.stream.is_some() {
-            (local_bounds.radius() * 0.1).max(1e-3)
-        } else {
-            0.0
-        };
+        // Close-up detail within a tenth of the object's size.
+        let fine_distance = (local_bounds.radius() * 0.1).max(1e-3);
         Self {
             id,
             name: name.into(),

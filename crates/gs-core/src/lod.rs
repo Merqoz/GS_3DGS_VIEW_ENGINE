@@ -3,8 +3,11 @@
 //! Every instance walks its asset's LOD tree in the asset's own coordinates:
 //!
 //! * nodes outside the (slightly widened) view frustum are skipped;
-//! * a node's projected size decides its level: the coarsest level that has
-//!   at least `detail` splats per pixel of projected area;
+//! * a node's projected size (its box as seen from the camera) decides its
+//!   level: the coarsest level that has at least `detail` splats per pixel of
+//!   projected area. Close-up priority multiplies that for parts within an
+//!   instance's `fine_distance`, more the closer they are, so what is near
+//!   the camera keeps its detail when the budget is tight;
 //! * an interior node whose coarsest level is already detailed enough is
 //!   drawn whole at that level, so a far-away instance costs only a few nodes;
 //! * below the coarsest level, splats are thinned: each leaf contributes a
@@ -113,6 +116,10 @@ pub struct LodParams {
     /// Frustum widening for culling, as a fraction of the view size, so a
     /// slightly stale list still covers the screen while the camera turns.
     pub cull_margin: f32,
+    /// Close-up priority: parts at distance `d` within an instance's
+    /// `fine_distance` `D` want `(D / d)^near_priority` times the detail
+    /// (at most 16x; 0 = every part alike).
+    pub near_priority: f32,
 }
 
 impl Default for LodParams {
@@ -124,6 +131,7 @@ impl Default for LodParams {
             density: 1.0,
             sort: true,
             cull_margin: 0.15,
+            near_priority: 1.0,
         }
     }
 }
@@ -282,8 +290,10 @@ impl LodBuilder {
         streams: &[Option<StreamView>],
         focal: f32,
         detail: f32,
-        density: f32,
+        params: &LodParams,
     ) -> f64 {
+        let density = params.density.clamp(0.0, 1.0);
+        let near_priority = params.near_priority.max(0.0);
         self.picks.clear();
         let mut total = 0.0f64;
         for (pi, p) in self.prepared.iter().enumerate() {
@@ -305,12 +315,25 @@ impl LodBuilder {
                     Some(c) => !contains(c, &node.bounds),
                     None => false,
                 };
-                let d = ((node.center - p.camera).length() - node.radius).max(p.near);
-                let area_px = node.area * (focal / d) * (focal / d);
+                let to_node = node.center - p.camera;
+                let dist = to_node.length();
+                let d = (dist - node.radius).max(p.near);
+                // The box as seen from the camera (any side when inside it).
+                let area = if dist > node.radius {
+                    node.area_from(to_node / dist)
+                } else {
+                    node.area
+                };
+                let area_px = area * (focal / d) * (focal / d);
                 if area_px < MIN_AREA_PX {
                     continue;
                 }
-                let target = detail * area_px;
+                let near = if near_priority > 0.0 && d < p.fine_local {
+                    (p.fine_local / d).min(16.0).powf(near_priority).min(16.0)
+                } else {
+                    1.0
+                };
+                let target = detail * area_px * near;
                 let coarse_n = asset.range(ni as usize, coarsest)[1] as f32;
                 if let Some([a, b]) = node.children
                     && coarse_n < target
@@ -408,17 +431,16 @@ impl LodBuilder {
         {
             return;
         }
-        let density = params.density.clamp(0.0, 1.0);
         let budget = params.budget as f64;
 
         // Largest detail (up to the requested one) that fits the budget.
         let mut detail = params.detail.max(1e-6);
-        if self.select(assets, streams, focal, detail, density) > budget {
+        if self.select(assets, streams, focal, detail, params) > budget {
             let (mut lo, mut hi) = (1e-7f32, detail);
             self.best.clear();
             for _ in 0..18 {
                 let mid = (lo * hi).sqrt();
-                if self.select(assets, streams, focal, mid, density) <= budget {
+                if self.select(assets, streams, focal, mid, params) <= budget {
                     lo = mid;
                     std::mem::swap(&mut self.best, &mut self.picks);
                 } else {
@@ -430,7 +452,7 @@ impl LodBuilder {
             }
             detail = lo;
             if self.best.is_empty() {
-                self.select(assets, streams, focal, detail, density);
+                self.select(assets, streams, focal, detail, params);
             } else {
                 std::mem::swap(&mut self.best, &mut self.picks);
             }
@@ -976,6 +998,63 @@ mod tests {
             assert_eq!(off.stats.streamed, 0);
             assert!(off.wanted.is_empty());
         }
+    }
+
+    #[test]
+    fn close_up_priority_gives_near_copies_more_of_the_budget() {
+        let c = synthetic::terrain(20_000);
+        let assets = vec![Arc::new(SplatAsset::from_cloud("ground", &c))];
+        let b = assets[0].bounds();
+        let r = b.radius();
+        // A copy two radii in front of the camera and one ten radii away.
+        let at = |z: f32| Instance {
+            fine_distance: 2.0 * r,
+            ..Instance::new(0, Mat4::from_translation(Vec3::new(0.0, 0.0, z)))
+        };
+        let instances = [at(0.0), at(-8.0 * r)];
+        let eye = b.center() + Vec3::new(0.0, 0.5 * r, 2.0 * r);
+        let view = look_at(eye, b.center() - Vec3::new(0.0, 0.0, 3.0 * r), 800.0);
+        let split = |near_priority: f32| {
+            let params = LodParams {
+                budget: 8_000,
+                near_priority,
+                ..Default::default()
+            };
+            let list = build(&assets, &instances, &view, &params);
+            assert!(list.stats.splats <= 8_000);
+            let near_n = list.entries.iter().filter(|e| e[1] & 0xffff == 0).count();
+            (near_n, list.stats.splats as usize - near_n)
+        };
+        let (even, close_up) = (split(0.0), split(1.0));
+        let share = |(near, far): (usize, usize)| near as f32 / (near + far).max(1) as f32;
+        assert!(even.1 > 0, "the far copy is drawn: {even:?}");
+        assert!(
+            share(close_up) > share(even) && close_up.1 < even.1,
+            "near/far {close_up:?} with priority, {even:?} without"
+        );
+    }
+
+    #[test]
+    fn ground_seen_at_a_grazing_angle_needs_less_detail() {
+        let c = synthetic::terrain(20_000);
+        let assets = vec![Arc::new(SplatAsset::from_cloud("ground", &c))];
+        let b = assets[0].bounds();
+        let one = [Instance::new(0, Mat4::IDENTITY)];
+        let d = b.radius() * 3.0;
+        let params = LodParams {
+            detail: 0.002,
+            ..Default::default()
+        };
+        let from = |eye: Vec3| build(&assets, &one, &look_at(eye, b.center(), 800.0), &params);
+        let above = from(b.center() + Vec3::new(0.2 * d, d, 0.0));
+        let grazing = from(b.center() + Vec3::new(d, d * 0.05, 0.0));
+        assert!(above.stats.splats > 0);
+        assert!(
+            grazing.stats.splats < above.stats.splats,
+            "grazing {} vs above {}",
+            grazing.stats.splats,
+            above.stats.splats
+        );
     }
 
     #[test]

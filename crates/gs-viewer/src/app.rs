@@ -23,7 +23,7 @@ use gs_render::{
 };
 
 use crate::StartItem;
-use crate::camera::OrbitCamera;
+use crate::camera::{OrbitCamera, Pose};
 
 /// Paints the renderer's offscreen image inside egui's render pass.
 struct ResolveCallback {
@@ -132,6 +132,19 @@ impl ListKey {
     }
 }
 
+/// Everything a rendered frame depends on: when it is unchanged, the last
+/// image is shown again instead of drawing every splat once more.
+#[derive(Clone, PartialEq)]
+struct RenderKey {
+    view: [f32; 16],
+    proj: [f32; 16],
+    size: [u32; 2],
+    settings: RenderSettings,
+    instances: Vec<(u32, [f32; 16])>,
+    /// `ViewerApp::gpu_gen` (draw list, streamed blocks, scene).
+    gpu_gen: u64,
+}
+
 /// Shows a cheap mode while the camera moves, splats when it settles.
 struct MotionSwitch {
     enabled: bool,
@@ -169,6 +182,16 @@ pub struct ViewerApp {
     budget: u32,
     /// Wanted splats per pixel of projected area (the budget may lower it).
     detail: f32,
+    /// Close-up priority (see `LodParams::near_priority`).
+    near_priority: f32,
+    /// While the camera moves, draw a share of the budget to hold `motion_fps`.
+    light_motion: bool,
+    motion_fps: f32,
+    /// The share of the budget used while moving (adjusted from frame times).
+    motion_share: f32,
+    motion_share_updated: Instant,
+    /// The camera moved within the settle time (set each frame).
+    moving_now: bool,
     /// How much of a streamed SOG scene to load.
     sog: SogOptions,
     /// Streams the levels of SOG scenes that were not loaded, near the camera.
@@ -190,6 +213,9 @@ pub struct ViewerApp {
     last_motion: Instant,
     shown_mode: DisplayMode,
     drawn: u32,
+    /// Bumped whenever what is on the GPU changes (list, streamed data, scene).
+    gpu_gen: u64,
+    last_render: Option<RenderKey>,
 
     loads: Vec<LoadJob>,
     messages: Vec<String>,
@@ -248,13 +274,21 @@ impl ViewerApp {
             sort_time: Duration::ZERO,
             list_stats: LodStats::default(),
             last_key: None,
-            // The browser sorts on its only thread, so it starts with a smaller budget.
+            // For the still image: it is drawn once, and while the camera moves
+            // only a share of it is used (see `motion_share`). The browser sorts
+            // on its only thread, so it starts lower.
             budget: if cfg!(target_arch = "wasm32") {
-                1_500_000
+                2_000_000
             } else {
-                2_500_000
+                4_000_000
             },
             detail: 1.0,
+            near_priority: 1.0,
+            light_motion: true,
+            motion_fps: 30.0,
+            motion_share: 0.35,
+            motion_share_updated: Instant::now(),
+            moving_now: false,
             sog: SogOptions::default(),
             streamer: None,
             // Browsers have less memory to spare.
@@ -279,6 +313,8 @@ impl ViewerApp {
             last_motion: Instant::now(),
             shown_mode: DisplayMode::Splats,
             drawn: 0,
+            gpu_gen: 0,
+            last_render: None,
             loads: Vec::new(),
             messages: Vec::new(),
             frame_times: VecDeque::new(),
@@ -468,6 +504,7 @@ impl ViewerApp {
         self.scene_gen += 1;
         if first {
             self.frame_all();
+            self.camera.snap();
             if let Some(v) = self.pending_view.take() {
                 self.set_view(v);
             }
@@ -476,7 +513,7 @@ impl ViewerApp {
 
     /// Orbit centre x, y, z, distance, yaw and pitch (degrees).
     fn view_values(&self) -> [f32; 6] {
-        let c = &self.camera;
+        let c = self.camera.goal();
         [
             c.target.x,
             c.target.y,
@@ -488,11 +525,12 @@ impl ViewerApp {
     }
 
     fn set_view(&mut self, v: [f32; 6]) {
-        let c = &mut self.camera;
-        c.target = Vec3::new(v[0], v[1], v[2]);
-        c.distance = v[3].max(1e-4);
-        c.yaw = v[4].to_radians();
-        c.pitch = v[5].to_radians().clamp(-1.55, 1.55);
+        self.camera.set_pose(Pose {
+            target: Vec3::new(v[0], v[1], v[2]),
+            distance: v[3].max(1e-4),
+            yaw: v[4].to_radians(),
+            pitch: v[5].to_radians(),
+        });
     }
 
     fn message(&mut self, msg: String) {
@@ -535,6 +573,7 @@ impl ViewerApp {
     // ------------------------------------------------------------ sorting --
 
     fn upload_scene(&mut self) {
+        self.gpu_gen += 1;
         // Objects may share an asset; upload each asset once.
         let mut assets: Vec<Arc<SplatAsset>> = Vec::new();
         self.asset_of_object = self
@@ -628,14 +667,43 @@ impl ViewerApp {
     }
 
     fn lod_params(&self, sort: bool) -> LodParams {
+        // While moving, a share of the budget keeps the frame rate up.
+        let share = if self.light_motion && self.moving_now {
+            self.motion_share
+        } else {
+            1.0
+        };
+        let budget = ((self.budget as f32 * share) as u32).max(self.budget.min(100_000));
         LodParams {
-            budget: self.budget.min(self.renderer.max_draw_entries()),
+            budget: budget.min(self.renderer.max_draw_entries()),
             detail: self.detail,
             min_opacity: self.settings.opacity_cutoff,
             density: self.settings.density,
             sort,
+            near_priority: self.near_priority,
             ..Default::default()
         }
+    }
+
+    /// While moving: fewer splats if frames take longer than the target,
+    /// more if they are well within it. Checked a few times a second, so a
+    /// new draw list has arrived in between.
+    fn adjust_motion_share(&mut self) {
+        if self.motion_share_updated.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        let n = self.frame_times.len().min(8);
+        if n < 4 {
+            return;
+        }
+        let avg = self.frame_times.iter().rev().take(n).sum::<f32>() / n as f32;
+        let target = 1.0 / self.motion_fps.max(5.0);
+        if avg > target * 1.15 {
+            self.motion_share = (self.motion_share * 0.75).max(0.04);
+        } else if avg < target * 0.8 {
+            self.motion_share = (self.motion_share * 1.15).min(1.0);
+        }
+        self.motion_share_updated = Instant::now();
     }
 
     fn list_key(&self, frame: &FrameInput, instances: &[Instance], sort: bool) -> ListKey {
@@ -674,6 +742,7 @@ impl ViewerApp {
                 return;
             }
             self.renderer.upload_draw_list(&out.list.entries);
+            self.gpu_gen += 1;
             self.list_stats = out.list.stats;
             self.sorted = Some(key);
             self.sort_time = out.elapsed;
@@ -685,10 +754,13 @@ impl ViewerApp {
 
     /// Takes finished chunks into the stream pool and starts the next.
     fn update_streaming(&mut self) {
+        // The browser decodes on its only thread: not while the camera moves.
+        let may_start = !(cfg!(target_arch = "wasm32") && self.moving_now);
         if let Some(s) = &mut self.streamer {
-            let writes = s.update();
+            let writes = s.update(may_start);
             if !writes.is_empty() {
                 self.renderer.write_stream(&writes);
+                self.gpu_gen += 1;
             }
         }
     }
@@ -775,7 +847,6 @@ impl ViewerApp {
         ui: &egui::Ui,
         response: &egui::Response,
         rect: egui::Rect,
-        dt: f32,
     ) -> bool {
         let shift = ui.input(|i| i.modifiers.shift);
         let d = response.drag_delta();
@@ -822,9 +893,10 @@ impl ViewerApp {
             if dir != Vec3::ZERO {
                 // Speed follows the orbit distance: slow up close, fast when zoomed out.
                 let boost = if shift { 4.0 } else { 1.0 };
-                let reach = self.camera.distance.max(self.camera.scene_radius * 1e-3);
+                let goal = self.camera.goal();
+                let reach = goal.distance.max(self.camera.scene_radius * 1e-3);
                 let speed = reach * 0.6 * self.fly_speed * boost;
-                self.camera.fly(dir.normalize(), dt, speed);
+                self.camera.fly(dir.normalize(), speed);
                 active = true;
             }
         }
@@ -836,7 +908,9 @@ impl ViewerApp {
     fn viewport(&mut self, ui: &mut egui::Ui, dt: f32) {
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        let steering = self.handle_camera_input(ui, &response, rect, dt);
+        let steering = self.handle_camera_input(ui, &response, rect);
+        // Ease the camera towards where the input is taking it.
+        let gliding = self.camera.update(dt);
 
         if self.uploaded_gen != self.scene_gen {
             self.upload_scene();
@@ -855,11 +929,15 @@ impl ViewerApp {
         let changed = self.last_key.as_ref().is_none_or(|k| {
             k.view != probe.view || k.instances != probe.instances || k.size != probe.size
         });
-        if steering || changed {
+        if steering || gliding || changed {
             self.last_motion = Instant::now();
         }
         self.last_key = Some(probe);
         let moving = self.last_motion.elapsed() < self.motion.settle;
+        self.moving_now = moving;
+        if moving && self.light_motion {
+            self.adjust_motion_share();
+        }
 
         self.poll_sort();
         self.update_streaming();
@@ -875,6 +953,7 @@ impl ViewerApp {
             .is_some_and(|k| !k.same_instances(&key))
         {
             self.renderer.upload_draw_list(&[]);
+            self.gpu_gen += 1;
             self.sorted = None;
             self.list_stats = LodStats::default();
         }
@@ -907,9 +986,25 @@ impl ViewerApp {
                 model: i.model,
             })
             .collect();
-        let stats = self.renderer.render(&frame, &settings, &gpu_instances);
-        self.shown_mode = mode;
-        self.drawn = stats.instances;
+        // Draw the splats only when something changed; otherwise the last
+        // image is shown again (hovering the panel costs nothing).
+        let render_key = RenderKey {
+            view: frame.view.to_cols_array(),
+            proj: frame.proj.to_cols_array(),
+            size: frame.size,
+            settings: settings.clone(),
+            instances: gpu_instances
+                .iter()
+                .map(|i| (i.asset, i.model.to_cols_array()))
+                .collect(),
+            gpu_gen: self.gpu_gen,
+        };
+        if self.continuous || self.last_render.as_ref() != Some(&render_key) {
+            let stats = self.renderer.render(&frame, &settings, &gpu_instances);
+            self.shown_mode = mode;
+            self.drawn = stats.instances;
+            self.last_render = Some(render_key);
+        }
 
         if let Some((pipeline, bind_group)) =
             self.renderer.screen_resolve(self.target_format, &settings)
@@ -1114,33 +1209,33 @@ impl ViewerApp {
                 };
                 ui.weak(format!("Detail levels: {}{skipped}", sizes.join(", ")));
             }
+            let mut on = o.fine_distance > 0.0;
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut on, "Close-up detail within")
+                    .on_hover_text(
+                        "Parts of this object this close to the camera get the detail first. \
+                         For streamed SOG scenes, the finer levels that were not loaded are \
+                         streamed in there, piece by piece, and dropped when you move away.",
+                    )
+                    .changed()
+                {
+                    o.fine_distance = if on {
+                        (o.local_bounds.radius() * o.transform.scale * 0.1).max(1e-3)
+                    } else {
+                        0.0
+                    };
+                }
+                if on {
+                    ui.add(
+                        egui::DragValue::new(&mut o.fine_distance)
+                            .speed(radius as f64 * 0.002)
+                            .range(1e-3..=1e7)
+                            .suffix(" m"),
+                    );
+                }
+            });
             if let Some(stream) = &o.asset.stream {
-                let mut on = o.fine_distance > 0.0;
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut on, "Finest detail within")
-                        .on_hover_text(
-                            "The finer levels that were not loaded are streamed in, piece by \
-                             piece, for the parts of this object this close to the camera, \
-                             and dropped again when you move away.",
-                        )
-                        .changed()
-                    {
-                        o.fine_distance = if on {
-                            (o.local_bounds.radius() * o.transform.scale * 0.1).max(1e-3)
-                        } else {
-                            0.0
-                        };
-                    }
-                    if on {
-                        ui.add(
-                            egui::DragValue::new(&mut o.fine_distance)
-                                .speed(radius as f64 * 0.002)
-                                .range(1e-3..=1e7)
-                                .suffix(" m"),
-                        );
-                    }
-                });
                 let levels: Vec<String> = stream.levels.iter().map(|l| format!("L{l}")).collect();
                 ui.weak(format!(
                     "Streamable: {} ({} splats, read from the file when needed)",
@@ -1293,14 +1388,28 @@ impl ViewerApp {
                         ui.selectable_value(&mut self.motion.mode, m, m.label());
                     }
                 });
-            let mut ms = self.motion.settle.as_millis() as u32;
-            if ui
-                .add(egui::Slider::new(&mut ms, 0..=600).text("Settle delay (ms)"))
-                .changed()
-            {
-                self.motion.settle = Duration::from_millis(ms as u64);
-            }
         });
+        ui.checkbox(&mut self.light_motion, "Lighter detail while moving")
+            .on_hover_text(
+                "While the camera moves, draw fewer splats so the frame rate stays near the \
+                 target; the full detail comes back as soon as it stops.",
+            );
+        ui.add_enabled_ui(self.light_motion, |ui| {
+            ui.add(
+                egui::Slider::new(&mut self.motion_fps, 15.0..=120.0)
+                    .text("Target FPS while moving"),
+            );
+        });
+        ui.checkbox(&mut self.camera.smooth, "Smooth camera")
+            .on_hover_text("Orbit, pan, zoom and flying glide to a stop instead of jumping");
+        let mut ms = self.motion.settle.as_millis() as u32;
+        if ui
+            .add(egui::Slider::new(&mut ms, 0..=600).text("Settle delay (ms)"))
+            .on_hover_text("How long the camera must be still before it counts as stopped")
+            .changed()
+        {
+            self.motion.settle = Duration::from_millis(ms as u64);
+        }
         ui.add_space(4.0);
         ui.add(
             egui::Slider::new(&mut self.settings.point_size, 1.0..=20.0).text("Point size (px)"),
@@ -1324,8 +1433,9 @@ impl ViewerApp {
                 .custom_formatter(|v, _| fmt_short(v as usize)),
         )
         .on_hover_text(
-            "Most splats drawn per frame, all objects and copies together. \
-             Near parts get the detail first; far copies are thinned.",
+            "Most splats drawn for the still image, all objects and copies together. \
+             Near parts get the detail first; far copies are thinned. While the camera \
+             moves, a share of it is used to keep the frame rate (see Display).",
         );
         ui.add(
             egui::Slider::new(&mut self.detail, 0.02..=4.0)
@@ -1336,6 +1446,12 @@ impl ViewerApp {
             "Splats wanted per pixel of screen area. The budget can lower it; \
              lower values draw coarser levels sooner.",
         );
+        ui.add(egui::Slider::new(&mut self.near_priority, 0.0..=2.0).text("Close-up priority"))
+            .on_hover_text(
+                "Parts of an object within its close-up distance get the detail first, the more \
+             the closer they are; the far background is thinned first when the budget is \
+             tight. 0 = every part alike.",
+            );
         ui.checkbox(&mut self.settings.lod_colors, "Colour by detail level")
             .on_hover_text(
                 "By the level numbers in the file: red = L0 (finest), then orange, yellow, \
@@ -1489,11 +1605,8 @@ impl ViewerApp {
                 self.frame_all();
             }
             if ui.button("Reset view").clicked() {
-                let fov = self.camera.fov_y_deg;
-                self.camera = OrbitCamera {
-                    fov_y_deg: fov,
-                    ..Default::default()
-                };
+                let home = OrbitCamera::default().pose;
+                self.camera.look_from(home.yaw, home.pitch);
                 self.frame_all();
             }
         });
@@ -1550,6 +1663,12 @@ impl ViewerApp {
             self.shown_mode.label(),
             fmt_count(self.drawn as usize)
         ));
+        if self.light_motion {
+            ui.weak(format!(
+                "While moving: {:.0}% of the budget",
+                self.motion_share * 100.0
+            ));
+        }
         let s = self.list_stats;
         ui.label(format!(
             "LOD + sort: {:.1} ms · {} splats · detail {:.2}",

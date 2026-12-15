@@ -14,6 +14,8 @@
 //!                                 --max-load for parts within M units of the
 //!                                 camera (default: 0 = off)
 //!   --pool N                      records the stream pool holds (default: 2000000)
+//!   --near-priority K             close-up priority within --fine-distance
+//!                                 (default: 1, 0 = off)
 //!   --lod-colors                  tint splats by detail level (red = finest)
 //!   --crop                        draw only the main area (drops sky domes)
 //!   --out FILE.png                output (default: snapshot.png)
@@ -69,6 +71,7 @@ fn main() -> anyhow::Result<()> {
     let mut crop = false;
     let mut fine_distance = 0f32;
     let mut pool_records = 2_000_000u32;
+    let mut near_priority = LodParams::default().near_priority;
     let mut eye: Option<Vec3> = None;
     let mut aim: Option<Vec3> = None;
     while let Some(a) = args.next() {
@@ -83,6 +86,7 @@ fn main() -> anyhow::Result<()> {
             "--crop" => crop = true,
             "--fine-distance" => fine_distance = val()?.parse()?,
             "--pool" => pool_records = val()?.parse()?,
+            "--near-priority" => near_priority = val()?.parse()?,
             "--eye" => eye = Some(parse_vec3(&val()?)?),
             "--target" => aim = Some(parse_vec3(&val()?)?),
             "--out" => out = val()?,
@@ -193,6 +197,7 @@ fn main() -> anyhow::Result<()> {
         budget,
         sort: settings.mode.needs_sort(),
         density: settings.density,
+        near_priority,
         ..Default::default()
     };
     let assets = [object.asset.clone()];
