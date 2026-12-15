@@ -3,7 +3,7 @@
 //! self-test, automated. On machines without any GPU adapter the tests print a
 //! note and pass; CI installs a software Vulkan driver (lavapipe) so they run.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use glam::{Mat4, Quat, Vec3};
 use gs_core::sort::{DepthSorter, ObjectDepth, SortParams, SortScene};
@@ -11,16 +11,40 @@ use gs_core::{CloudKind, SplatCloud, UpAxis};
 use gs_render::headless::{self, Headless};
 use gs_render::{DisplayMode, FrameInput, GaussianMode, ObjectInput, RenderSettings, Renderer};
 
-fn gpu() -> Option<Headless> {
-    let h = headless::create_device();
-    match &h {
-        Some(h) => eprintln!(
-            "GPU: {} ({:?})",
-            h.adapter_info.name, h.adapter_info.backend
-        ),
-        None => eprintln!("no GPU adapter found; skipping golden-image test"),
+/// The GPU shared by all tests, plus a lock so they take turns. Software
+/// drivers (lavapipe in CI) have crashed when several test threads created
+/// devices and rendered at the same time.
+struct Gpu {
+    _turn: MutexGuard<'static, ()>,
+    device: &'static Headless,
+}
+
+impl std::ops::Deref for Gpu {
+    type Target = Headless;
+    fn deref(&self) -> &Headless {
+        self.device
     }
-    h
+}
+
+fn gpu() -> Option<Gpu> {
+    static DEVICE: OnceLock<Option<Headless>> = OnceLock::new();
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let device = DEVICE.get_or_init(|| {
+        let h = headless::create_device();
+        match &h {
+            Some(h) => eprintln!(
+                "GPU: {} ({:?})",
+                h.adapter_info.name, h.adapter_info.backend
+            ),
+            None => eprintln!("no GPU adapter found; skipping golden-image tests"),
+        }
+        h
+    });
+    device.as_ref().map(|device| Gpu {
+        _turn: turn,
+        device,
+    })
 }
 
 struct Splat {
