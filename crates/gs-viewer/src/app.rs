@@ -14,10 +14,12 @@ use web_time::{Duration, Instant};
 use eframe::{egui, egui_wgpu, wgpu};
 use glam::Vec3;
 use gs_core::lod::{Instance, LodParams, LodStats};
-use gs_core::sort::{SortJob, SortWorker};
+use gs_core::sort::{SortJob, SortWorker, spawn_sort_worker};
+use gs_core::stream::{AssetPoolBases, Streamer};
 use gs_core::{Aabb, CloudKind, SceneObject, SogOptions, SplatAsset, UpAxis};
 use gs_render::{
     DisplayMode, FrameInput, GaussianMode, InstanceInput, RenderSettings, Renderer, SceneInfo,
+    StreamPoolRequest,
 };
 
 use crate::StartItem;
@@ -99,12 +101,25 @@ struct ListKey {
     scene_gen: u64,
     size: [u32; 2],
     view: [f32; 16],
-    /// Asset, transform and crop box of every instance (copies of visible objects).
-    instances: Vec<(u32, [f32; 16], [f32; 6])>,
+    /// Asset, transform, crop box and finest-detail distance of every
+    /// instance (copies of visible objects).
+    instances: Vec<(u32, [f32; 16], [f32; 6], f32)>,
     params: LodParams,
+    /// Streamed runs on the GPU (`Streamer::generation`).
+    stream_gen: u64,
 }
 
 impl ListKey {
+    /// Equal apart from the streamed runs: the list shows this view, maybe
+    /// with less detail than is now resident.
+    fn same_view(&self, other: &ListKey) -> bool {
+        self.scene_gen == other.scene_gen
+            && self.size == other.size
+            && self.view == other.view
+            && self.instances == other.instances
+            && self.params == other.params
+    }
+
     /// Same instances in the same order (the list's instance indices stay valid).
     fn same_instances(&self, other: &ListKey) -> bool {
         self.scene_gen == other.scene_gen
@@ -142,7 +157,9 @@ pub struct ViewerApp {
     asset_of_object: Vec<u32>,
     sorter: SortWorker,
     next_job: u64,
-    in_flight: Option<(u64, ListKey)>,
+    /// The sort running: job id, its key, and the stream pool's eviction
+    /// epoch its views were taken at.
+    in_flight: Option<(u64, ListKey, u64)>,
     /// The key the uploaded draw list was built for.
     sorted: Option<ListKey>,
     sort_time: Duration,
@@ -154,8 +171,15 @@ pub struct ViewerApp {
     detail: f32,
     /// How much of a streamed SOG scene to load.
     sog: SogOptions,
+    /// Streams the levels of SOG scenes that were not loaded, near the camera.
+    streamer: Option<Streamer>,
+    /// Records the GPU keeps for streamed levels (0 = no streaming).
+    stream_pool_records: u32,
+    ctx: egui::Context,
     /// Copies given to newly loaded objects (`--copies` / `?copies=`).
     new_object_copies: u32,
+    /// Camera to use once the first object is in (`--view` / `?view=`).
+    pending_view: Option<[f32; 6]>,
 
     camera: OrbitCamera,
     fly_speed: f32,
@@ -199,7 +223,7 @@ impl ViewerApp {
         log::info!("GPU: {adapter}");
 
         let ctx = cc.egui_ctx.clone();
-        let sorter = SortWorker::spawn(move || ctx.request_repaint());
+        let sorter = spawn_sort_worker(move || ctx.request_repaint());
         #[cfg(target_arch = "wasm32")]
         let incoming = mpsc::channel();
         #[cfg(target_arch = "wasm32")]
@@ -232,7 +256,16 @@ impl ViewerApp {
             },
             detail: 1.0,
             sog: SogOptions::default(),
+            streamer: None,
+            // Browsers have less memory to spare.
+            stream_pool_records: if cfg!(target_arch = "wasm32") {
+                1_000_000
+            } else {
+                2_000_000
+            },
+            ctx: cc.egui_ctx.clone(),
             new_object_copies: 1,
+            pending_view: None,
             camera: OrbitCamera::default(),
             fly_speed: 1.0,
             settings: RenderSettings::default(),
@@ -263,6 +296,7 @@ impl ViewerApp {
                 StartItem::Demo => app.load_demo(&cc.egui_ctx),
                 StartItem::Terrain(n) => app.load_terrain(&cc.egui_ctx, n),
                 StartItem::Copies(n) => app.new_object_copies = n.clamp(1, 10_000),
+                StartItem::View(v) => app.pending_view = Some(v),
             }
         }
         Ok(app)
@@ -356,7 +390,7 @@ impl ViewerApp {
             name,
             UpAxis::NegY,
             Box::new(move |progress| {
-                gs_core::load_asset_bytes(&file_name, &bytes, &sog, progress)
+                gs_core::load_asset_bytes(&file_name, bytes, &sog, progress)
                     .map_err(|e| format!("{file_name}: {e}"))
             }),
         );
@@ -434,7 +468,31 @@ impl ViewerApp {
         self.scene_gen += 1;
         if first {
             self.frame_all();
+            if let Some(v) = self.pending_view.take() {
+                self.set_view(v);
+            }
         }
+    }
+
+    /// Orbit centre x, y, z, distance, yaw and pitch (degrees).
+    fn view_values(&self) -> [f32; 6] {
+        let c = &self.camera;
+        [
+            c.target.x,
+            c.target.y,
+            c.target.z,
+            c.distance,
+            c.yaw.to_degrees(),
+            c.pitch.to_degrees(),
+        ]
+    }
+
+    fn set_view(&mut self, v: [f32; 6]) {
+        let c = &mut self.camera;
+        c.target = Vec3::new(v[0], v[1], v[2]);
+        c.distance = v[3].max(1e-4);
+        c.yaw = v[4].to_radians();
+        c.pitch = v[5].to_radians().clamp(-1.55, 1.55);
     }
 
     fn message(&mut self, msg: String) {
@@ -494,12 +552,55 @@ impl ViewerApp {
             })
             .collect();
         let refs: Vec<&SplatAsset> = assets.iter().map(|a| a.as_ref()).collect();
-        match self.renderer.upload_assets(&refs) {
+        // Room for streamed levels if any asset has some.
+        let streams: Vec<_> = assets.iter().filter_map(|a| a.stream.as_ref()).collect();
+        let request =
+            (!streams.is_empty() && self.stream_pool_records > 0).then(|| StreamPoolRequest {
+                records: self.stream_pool_records,
+                palette_slots: streams
+                    .iter()
+                    .map(|s| s.chunks.len() as u32)
+                    .sum::<u32>()
+                    .min(64),
+                rows_per_palette: streams
+                    .iter()
+                    .map(|s| s.max_palette_rows)
+                    .max()
+                    .unwrap_or(0)
+                    .max(1),
+            });
+        self.streamer = None;
+        match self.renderer.upload_scene(&refs, request) {
             Ok(info) => self.scene_info = Some(info),
             Err(e) => {
                 self.scene_info = None;
                 self.message(e.to_string());
             }
+        }
+        if let Some(pool) = self.renderer.stream_pool() {
+            let bases = (0..assets.len())
+                .map(|i| {
+                    let [records, rows] = self.renderer.asset_bases(i).unwrap_or_default();
+                    AssetPoolBases {
+                        records: pool.record_start - records,
+                        sh_rows: pool.sh_start - rows,
+                    }
+                })
+                .collect();
+            let ctx = self.ctx.clone();
+            // Decoded chunks kept for when the camera comes back.
+            let cache = if cfg!(target_arch = "wasm32") { 1 } else { 3 };
+            self.streamer = Some(Streamer::new(
+                pool.layout,
+                assets.clone(),
+                bases,
+                cache,
+                move || ctx.request_repaint(),
+            ));
+        } else if request.is_some() && self.scene_info.is_some() {
+            self.message(
+                "no GPU room for streaming finer levels; lower \"Load SOG scenes up to\"".into(),
+            );
         }
         self.draw_assets = Arc::new(assets);
         self.uploaded_gen = self.scene_gen;
@@ -519,6 +620,7 @@ impl ViewerApp {
                 asset,
                 model,
                 crop: o.crop,
+                fine_distance: o.fine_distance,
             }));
         }
         out.truncate(gs_core::lod::MAX_INSTANCES);
@@ -547,38 +649,67 @@ impl ViewerApp {
                     let c = i.crop.map_or([0.0; 6], |c| {
                         [c.min.x, c.min.y, c.min.z, c.max.x, c.max.y, c.max.z]
                     });
-                    (i.asset, i.model.to_cols_array(), c)
+                    (i.asset, i.model.to_cols_array(), c, i.fine_distance)
                 })
                 .collect(),
             params: self.lod_params(sort),
+            stream_gen: self.streamer.as_ref().map_or(0, |s| s.generation()),
         }
     }
 
     fn poll_sort(&mut self) {
         if let Some(out) = self.sorter.poll()
-            && let Some((id, key)) = self.in_flight.take()
+            && let Some((id, key, epoch)) = self.in_flight.take()
             && id == out.id
             && key.scene_gen == self.uploaded_gen
         {
+            // Pool blocks freed since the sort started may hold other
+            // splats now: such a list is dropped (a new one follows, as
+            // the stream generation moved on too).
+            if self
+                .streamer
+                .as_ref()
+                .is_some_and(|s| s.eviction_epoch() != epoch)
+            {
+                return;
+            }
             self.renderer.upload_draw_list(&out.list.entries);
             self.list_stats = out.list.stats;
             self.sorted = Some(key);
             self.sort_time = out.elapsed;
+            if let Some(s) = &mut self.streamer {
+                s.plan(&out.list.wanted);
+            }
+        }
+    }
+
+    /// Takes finished chunks into the stream pool and starts the next.
+    fn update_streaming(&mut self) {
+        if let Some(s) = &mut self.streamer {
+            let writes = s.update();
+            if !writes.is_empty() {
+                self.renderer.write_stream(&writes);
+            }
         }
     }
 
     fn submit_sort(&mut self, key: &ListKey, frame: &FrameInput, instances: &[Instance]) {
         let id = self.next_job;
+        let (streams, epoch) = match &mut self.streamer {
+            Some(s) => (s.views(), s.eviction_epoch()),
+            None => (Arc::default(), 0),
+        };
         let job = SortJob {
             id,
             assets: self.draw_assets.clone(),
+            streams,
             instances: instances.to_vec(),
             view: frame.lod_view(),
             params: key.params,
         };
         if self.sorter.submit(job) {
             self.next_job += 1;
-            self.in_flight = Some((id, key.clone()));
+            self.in_flight = Some((id, key.clone(), epoch));
         }
     }
 
@@ -731,6 +862,7 @@ impl ViewerApp {
         let moving = self.last_motion.elapsed() < self.motion.settle;
 
         self.poll_sort();
+        self.update_streaming();
         // Splats need a back-to-front list; the point modes (and the motion
         // switch while moving) only need the level-of-detail selection.
         let point_mode_now =
@@ -746,7 +878,7 @@ impl ViewerApp {
             self.sorted = None;
             self.list_stats = LodStats::default();
         }
-        let in_flight_matches = self.in_flight.as_ref().is_some_and(|(_, k)| *k == key);
+        let in_flight_matches = self.in_flight.as_ref().is_some_and(|(_, k, _)| *k == key);
         if self.sorted.as_ref() != Some(&key)
             && !in_flight_matches
             && !self.sorter.is_busy()
@@ -756,10 +888,12 @@ impl ViewerApp {
             self.submit_sort(&key, &frame, &instances);
         }
         let current = self.sorted.as_ref() == Some(&key);
+        // Streamed detail arriving does not count as the view being stale.
+        let current_view = self.sorted.as_ref().is_some_and(|k| k.same_view(&key));
         let list_sorted = self.sorted.as_ref().is_some_and(|k| k.params.sort);
 
         let mode = if self.settings.mode == DisplayMode::Splats
-            && ((self.motion.enabled && (moving || !current)) || !list_sorted)
+            && ((self.motion.enabled && (moving || !current_view)) || !list_sorted)
         {
             self.motion.mode
         } else {
@@ -794,6 +928,7 @@ impl ViewerApp {
         if moving
             || waiting_for_list
             || self.sorter.is_busy()
+            || self.streamer.as_ref().is_some_and(|s| s.is_busy())
             || !self.loads.is_empty()
             || self.continuous
         {
@@ -978,6 +1113,40 @@ impl ViewerApp {
                     format!(" · finer levels {:?} not loaded", o.asset.skipped_levels)
                 };
                 ui.weak(format!("Detail levels: {}{skipped}", sizes.join(", ")));
+            }
+            if let Some(stream) = &o.asset.stream {
+                let mut on = o.fine_distance > 0.0;
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut on, "Finest detail within")
+                        .on_hover_text(
+                            "The finer levels that were not loaded are streamed in, piece by \
+                             piece, for the parts of this object this close to the camera, \
+                             and dropped again when you move away.",
+                        )
+                        .changed()
+                    {
+                        o.fine_distance = if on {
+                            (o.local_bounds.radius() * o.transform.scale * 0.1).max(1e-3)
+                        } else {
+                            0.0
+                        };
+                    }
+                    if on {
+                        ui.add(
+                            egui::DragValue::new(&mut o.fine_distance)
+                                .speed(radius as f64 * 0.002)
+                                .range(1e-3..=1e7)
+                                .suffix(" m"),
+                        );
+                    }
+                });
+                let levels: Vec<String> = stream.levels.iter().map(|l| format!("L{l}")).collect();
+                ui.weak(format!(
+                    "Streamable: {} ({} splats, read from the file when needed)",
+                    levels.join(", "),
+                    fmt_short(stream.total_splats() as usize)
+                ));
             }
             ui.horizontal(|ui| {
                 ui.label("Copies");
@@ -1168,7 +1337,10 @@ impl ViewerApp {
              lower values draw coarser levels sooner.",
         );
         ui.checkbox(&mut self.settings.lod_colors, "Colour by detail level")
-            .on_hover_text("Red = finest loaded level, then orange, yellow, green, blue");
+            .on_hover_text(
+                "By the level numbers in the file: red = L0 (finest), then orange, yellow, \
+                 green, blue. Streamed detail shows as the finer colours.",
+            );
         let mut load = self.sog.max_splats;
         egui::ComboBox::from_label("Load SOG scenes up to")
             .selected_text(fmt_short(load))
@@ -1183,6 +1355,31 @@ impl ViewerApp {
                  the total stays under this. Applies to the next file you open.",
             );
         self.sog.max_splats = load;
+        let mut pool = self.stream_pool_records;
+        let label = |n: u32| {
+            if n == 0 {
+                "off".to_string()
+            } else {
+                format!("{} splats", fmt_short(n as usize))
+            }
+        };
+        egui::ComboBox::from_label("Streaming room")
+            .selected_text(label(pool))
+            .show_ui(ui, |ui| {
+                for n in [0, 500_000, 1_000_000, 2_000_000, 4_000_000] {
+                    ui.selectable_value(&mut pool, n, label(n));
+                }
+            })
+            .response
+            .on_hover_text(
+                "GPU memory kept for the finer levels streamed in near the camera \
+                 (40 bytes per splat, plus the same in RAM). Changing it uploads the \
+                 scene again.",
+            );
+        if pool != self.stream_pool_records {
+            self.stream_pool_records = pool;
+            self.scene_gen += 1;
+        }
     }
 
     fn look_section(&mut self, ui: &mut egui::Ui) {
@@ -1300,6 +1497,19 @@ impl ViewerApp {
                 self.frame_all();
             }
         });
+        // The view as text, for `--view` / `?view=` (to come back to it or share it).
+        let text = self.view_values().map(|x| format!("{x:.3}")).join(",");
+        ui.horizontal(|ui| {
+            ui.weak(format!("View: {text}"))
+                .on_hover_text("Orbit centre x, y, z, distance, yaw and pitch (degrees)");
+            if ui
+                .small_button("Copy")
+                .on_hover_text("Copy for --view on the command line or ?view= in the page URL")
+                .clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+            }
+        });
     }
 
     fn stats_section(&mut self, ui: &mut egui::Ui) {
@@ -1351,12 +1561,16 @@ impl ViewerApp {
             "Copies in view: {} of {} · {} tree nodes",
             s.instances_in_view, s.instances, s.nodes
         ));
+        // Stats are per level as numbered in the files (L0 = finest).
         let levels = self
             .draw_assets
             .iter()
-            .map(|a| a.level_count())
+            .flat_map(|a| {
+                let streamed = a.stream.iter().flat_map(|s| s.levels.iter());
+                a.levels.iter().chain(streamed).copied()
+            })
             .max()
-            .unwrap_or(1)
+            .map_or(1, |l| l as usize + 1)
             .min(8);
         if levels > 1 || s.thinned > 0 {
             let per: Vec<String> = s.per_level[..levels]
@@ -1364,10 +1578,42 @@ impl ViewerApp {
                 .map(|&n| fmt_short(n as usize))
                 .collect();
             ui.label(format!(
-                "Per level (finest first): {} · thinned {}",
+                "Per level (L0 first): {} · thinned {}",
                 per.join(" / "),
                 fmt_short(s.thinned as usize)
             ));
+        }
+        if let Some(st) = self.streamer.as_ref().map(|st| st.stats()) {
+            let mb =
+                |blocks: u32| blocks as f64 * gs_core::stream::BLOCK as f64 * 40.0 / 1_048_576.0;
+            let loading = if st.queued > 0 {
+                format!(" · loading {} chunk(s)", st.queued)
+            } else {
+                String::new()
+            };
+            ui.label(format!(
+                "Streamed: {} pieces · {} splats · {:.0} of {:.0} MB{loading}",
+                st.pool.runs,
+                fmt_short(st.pool.splats as usize),
+                mb(st.pool.blocks_used),
+                mb(st.pool.blocks)
+            ));
+            ui.label(format!(
+                "Streamed drawn: {} · pieces wanted {} ({} still coarser: loading or no room)",
+                fmt_short(s.streamed as usize),
+                s.stream_wanted,
+                s.stream_missing
+            ));
+            if st.chunks_decoded > 0 {
+                ui.weak(format!(
+                    "Chunks decoded: {} ({:.0} ms each on average)",
+                    st.chunks_decoded,
+                    st.decode_time.as_secs_f64() * 1000.0 / st.chunks_decoded as f64
+                ));
+            }
+            if let Some(e) = &st.last_error {
+                ui.colored_label(egui::Color32::from_rgb(230, 120, 80), e);
+            }
         }
     }
 }

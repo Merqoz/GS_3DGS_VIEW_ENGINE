@@ -10,6 +10,10 @@
 //!   --budget N                    most splats drawn, all copies together
 //!                                 (default: 4000000)
 //!   --max-load N                  SOG scenes: load detail up to N splats
+//!   --fine-distance M             SOG scenes: stream the levels left out by
+//!                                 --max-load for parts within M units of the
+//!                                 camera (default: 0 = off)
+//!   --pool N                      records the stream pool holds (default: 2000000)
 //!   --lod-colors                  tint splats by detail level (red = finest)
 //!   --crop                        draw only the main area (drops sky domes)
 //!   --out FILE.png                output (default: snapshot.png)
@@ -19,6 +23,8 @@
 //!   --size WxH                    image size (default: 1280x720)
 //!   --yaw DEG --pitch DEG         orbit angles (default: 35, 20)
 //!   --zoom F                      distance multiplier (default: 1)
+//!   --eye X,Y,Z --target X,Y,Z    camera position and aim (world units;
+//!                                 replace the orbit)
 //!   --up neg-y|pos-z|pos-y        input up axis (default: neg-y for files)
 //! ```
 
@@ -28,8 +34,23 @@ use std::time::Instant;
 use anyhow::{Context, bail};
 use glam::Vec3;
 use gs_core::lod::{DrawList, Instance, LodBuilder, LodParams};
+use gs_core::stream::StreamPool;
 use gs_core::{SceneObject, SogOptions, SplatAsset, UpAxis};
-use gs_render::{DisplayMode, FrameInput, GaussianMode, InstanceInput, RenderSettings, Renderer};
+use gs_render::{
+    DisplayMode, FrameInput, GaussianMode, InstanceInput, RenderSettings, Renderer,
+    StreamPoolRequest,
+};
+
+fn parse_vec3(v: &str) -> anyhow::Result<Vec3> {
+    let p: Vec<f32> = v
+        .split(',')
+        .map(|x| x.trim().parse::<f32>())
+        .collect::<Result<_, _>>()?;
+    match p[..] {
+        [x, y, z] => Ok(Vec3::new(x, y, z)),
+        _ => bail!("expected X,Y,Z"),
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -46,6 +67,10 @@ fn main() -> anyhow::Result<()> {
     let mut zoom = 1f32;
     let mut up: Option<UpAxis> = None;
     let mut crop = false;
+    let mut fine_distance = 0f32;
+    let mut pool_records = 2_000_000u32;
+    let mut eye: Option<Vec3> = None;
+    let mut aim: Option<Vec3> = None;
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
@@ -56,6 +81,10 @@ fn main() -> anyhow::Result<()> {
             "--max-load" => sog.max_splats = val()?.parse()?,
             "--lod-colors" => settings.lod_colors = true,
             "--crop" => crop = true,
+            "--fine-distance" => fine_distance = val()?.parse()?,
+            "--pool" => pool_records = val()?.parse()?,
+            "--eye" => eye = Some(parse_vec3(&val()?)?),
+            "--target" => aim = Some(parse_vec3(&val()?)?),
             "--out" => out = val()?,
             "--mode" => {
                 settings.mode = match val()?.as_str() {
@@ -128,20 +157,35 @@ fn main() -> anyhow::Result<()> {
         gpu.adapter_info.name, gpu.adapter_info.backend
     );
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
-    let info = renderer.upload_assets(&[&object.asset])?;
+    let stream = object.asset.stream.clone().filter(|_| fine_distance > 0.0);
+    let request = stream.as_ref().map(|s| StreamPoolRequest {
+        records: pool_records,
+        palette_slots: 32,
+        rows_per_palette: s.max_palette_rows.max(1),
+    });
+    let info = renderer.upload_scene(&[&object.asset], request)?;
     eprintln!("uploaded: {info:?}");
+    if let Some(s) = &stream {
+        eprintln!(
+            "streamable: levels {:?}, {} splats in {} chunks",
+            s.levels,
+            s.total_splats(),
+            s.chunks.len()
+        );
+    }
 
     let fov = 50f32;
     let dist = bounds.radius() / (fov.to_radians() * 0.5).sin() * zoom;
     let (yr, pr) = (yaw.to_radians(), pitch.to_radians());
     let dir = Vec3::new(pr.cos() * yr.sin(), pr.sin(), pr.cos() * yr.cos());
-    let target = bounds.center();
-    let frame = FrameInput::look_at(target + dir * dist, target, fov, size);
+    let target = aim.unwrap_or(bounds.center());
+    let frame = FrameInput::look_at(eye.unwrap_or(target + dir * dist), target, fov, size);
 
     let instances: Vec<Instance> = object
         .instance_matrices()
         .map(|model| Instance {
             crop: object.crop,
+            fine_distance,
             ..Instance::new(0, model)
         })
         .collect();
@@ -151,26 +195,66 @@ fn main() -> anyhow::Result<()> {
         density: settings.density,
         ..Default::default()
     };
-    let t = Instant::now();
+    let assets = [object.asset.clone()];
+    let gpu_pool = renderer.stream_pool();
+    let mut pool = gpu_pool.map(|g| StreamPool::new(g.layout));
+    let [splat_base, sh_base] = renderer.asset_bases(0).unwrap_or_default();
+    let mut builder = LodBuilder::default();
     let mut list = DrawList::default();
-    LodBuilder::default().build(
-        &[object.asset.clone()],
-        &instances,
-        &frame.lod_view(),
-        &params,
-        &mut list,
-    );
-    let s = list.stats;
-    eprintln!(
-        "LOD + sort in {:.2?}: {} splats from {}/{} copies, {} nodes, detail {:.3}, per level {:?}",
-        t.elapsed(),
-        s.splats,
-        s.instances_in_view,
-        s.instances,
-        s.nodes,
-        s.detail,
-        &s.per_level[..object.asset.level_count().min(8)]
-    );
+    // With streaming: build, load what the list wants, build again (twice
+    // at most, as the budget may move detail once runs are resident).
+    for round in 0..3 {
+        let streams = match (&pool, gpu_pool) {
+            (Some(p), Some(g)) => p.views(&assets, &[g.record_start - splat_base]),
+            _ => Vec::new(),
+        };
+        let t = Instant::now();
+        builder.build_streamed(
+            &assets,
+            &streams,
+            &instances,
+            &frame.lod_view(),
+            &params,
+            &mut list,
+        );
+        let s = list.stats;
+        eprintln!(
+            "LOD + sort in {:.2?}: {} splats from {}/{} copies, {} nodes, detail {:.3}, per level {:?}",
+            t.elapsed(),
+            s.splats,
+            s.instances_in_view,
+            s.instances,
+            s.nodes,
+            s.detail,
+            &s.per_level[..5]
+        );
+        let (Some(pool), Some(g), Some(info)) = (pool.as_mut(), gpu_pool, &stream) else {
+            break;
+        };
+        eprintln!(
+            "  streamed: {} splats drawn; {} runs wanted, {} missing",
+            s.streamed, s.stream_wanted, s.stream_missing
+        );
+        let requests = pool.plan(&list.wanted, std::slice::from_ref(&object.asset.stream));
+        if requests.is_empty() || round == 2 {
+            break;
+        }
+        for req in &requests {
+            let t = Instant::now();
+            let decoded = info.decode_chunk(req.chunk)?;
+            let decode_time = t.elapsed();
+            let writes = pool.insert(0, req.chunk, info, &decoded, g.sh_start - sh_base);
+            renderer.write_stream(&writes);
+            eprintln!(
+                "  chunk {} ({} splats): decoded in {decode_time:.2?}, kept {} runs at {:.0} m",
+                req.chunk,
+                decoded.records.len(),
+                req.runs.len(),
+                req.distance
+            );
+        }
+        eprintln!("  pool: {:?}", pool.stats());
+    }
     renderer.upload_draw_list(&list.entries);
 
     let t = Instant::now();

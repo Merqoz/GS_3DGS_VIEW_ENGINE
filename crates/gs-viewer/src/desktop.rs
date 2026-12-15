@@ -27,11 +27,20 @@ fn parse_args() -> Vec<StartItem> {
                     .unwrap_or(1);
                 items.push(StartItem::Copies(n));
             }
+            Some("--view") => match args
+                .next()
+                .and_then(|v| v.to_str().and_then(crate::parse_view))
+            {
+                Some(v) => items.push(StartItem::View(v)),
+                None => eprintln!("--view needs X,Y,Z,DISTANCE,YAW,PITCH"),
+            },
             Some("--help") | Some("-h") => {
                 println!(
-                    "gs-viewer [--copies N] [--demo] [--terrain N] [FILE]...\n\n\
+                    "gs-viewer [--copies N] [--view V] [--demo] [--terrain N] [FILE]...\n\n\
                      FILE          .ply, .splat, .sog, a zipped SOG scene or lod-meta.json\n\
                      --copies N    give the objects that follow N copies on a grid\n\
+                     --view V      start at a view: X,Y,Z,DISTANCE,YAW,PITCH (orbit\n\
+                     \x20             centre, distance, angles in degrees; see Camera)\n\
                      --demo        load the built-in test scene\n\
                      --terrain N   generate an N-splat landscape (performance test)"
                 );

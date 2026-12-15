@@ -23,7 +23,10 @@ mod renderer;
 
 pub mod headless;
 
-pub use renderer::{FrameInput, FrameStats, InstanceInput, Renderer, SceneInfo, UploadError};
+pub use renderer::{
+    FrameInput, FrameStats, InstanceInput, Renderer, SceneInfo, StreamPoolGpu, StreamPoolRequest,
+    UploadError,
+};
 
 /// How splats are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

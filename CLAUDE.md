@@ -20,6 +20,10 @@ Rust workspace: `gs-core` (CPU data/formats/sort), `gs-render` (wgpu + WGSL), `g
   (`SPLAT_PAGES` in `renderer.rs`, `splats0..3` in the shader).
 - LOD selection, thinning and sorting happen on the CPU (`gs_core::lod`); the GPU only draws the
   list it is given. Keep per-frame CPU work proportional to the splats drawn, not stored.
+- Streamed levels (`gs_core::stream`) live in pool blocks in the last record page. A pool block
+  must never be rewritten while the list on screen draws it: evict only runs the latest planned
+  list did not draw, and drop lists built from views older than the latest eviction
+  (`Streamer::eviction_epoch`).
 - Rendering changes need a passing `cargo test -p gs-render --test golden`; without a GPU,
   install `mesa-vulkan-drivers` (lavapipe) so these tests run instead of skipping.
 - The viewer also runs in browsers (wasm32, WebGPU, one thread): use `web_time` instead of

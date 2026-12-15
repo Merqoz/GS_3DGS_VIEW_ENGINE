@@ -74,6 +74,48 @@ fn main() {
         q(0.5),
         q(0.95)
     );
+    if let Some(stream) = &asset.stream {
+        println!(
+            "streamable: levels {:?}, {} splats in {} chunks (palettes up to {} rows)",
+            stream.levels,
+            stream.total_splats(),
+            stream.chunks.len(),
+            stream.max_palette_rows
+        );
+        // Run sizes of the finest level per leaf, and the densest leaves.
+        let mut runs: Vec<(u32, usize)> = (0..asset.leaves.len())
+            .map(|k| (stream.run_count(k, 0), k))
+            .filter(|r| r.0 > 0)
+            .collect();
+        runs.sort_unstable();
+        let q = |p: f32| runs[((runs.len() - 1) as f32 * p) as usize].0;
+        println!(
+            "finest runs per leaf: {} leaves, sizes 50/90/99/max: {} / {} / {} / {}",
+            runs.len(),
+            q(0.5),
+            q(0.9),
+            q(0.99),
+            q(1.0)
+        );
+        let mut dense: Vec<(f32, usize)> = runs
+            .iter()
+            .map(|&(n, k)| {
+                let node = &asset.nodes[asset.leaves[k] as usize];
+                (n as f32 / node.area.max(1e-6), k)
+            })
+            .collect();
+        dense.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for &(density, k) in dense.iter().take(5) {
+            let node = &asset.nodes[asset.leaves[k] as usize];
+            println!(
+                "  dense leaf {k}: {} splats, centre {:.1?}, radius {:.1}, {:.0} splats/m2",
+                stream.run_count(k, 0),
+                node.center.to_array(),
+                node.radius,
+                density
+            );
+        }
+    }
     asset.validate().expect("asset is consistent");
     println!("validate: ok");
 }

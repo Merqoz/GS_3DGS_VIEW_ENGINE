@@ -12,10 +12,13 @@
 //!   instances draw such prefixes: the cost follows the splats drawn, not the
 //!   splats stored.
 
+use std::sync::Arc;
+
 use glam::Vec3;
 
 use crate::cloud::{Aabb, CloudKind, SplatCloud};
 use crate::record::{self, NO_SH, SplatRecord};
+use crate::stream::StreamInfo;
 
 /// One node of the LOD tree.
 #[derive(Clone, Debug)]
@@ -76,6 +79,26 @@ pub struct SplatAsset {
     pub leaves: Vec<u32>,
     /// Per node: its leaves as a span `[start, end)` of `leaves`.
     pub leaf_span: Vec<[u32; 2]>,
+    /// Finer levels that stay in the file and are loaded on demand for the
+    /// leaves near the camera (Streamed SOG scenes; see `crate::stream`).
+    pub stream: Option<Arc<StreamInfo>>,
+}
+
+/// Seed for shuffling the run of leaf `leaf` (position in `leaves`) at a level.
+pub(crate) fn run_seed(leaf: usize, slot: usize) -> u64 {
+    (leaf as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ slot as u64
+}
+
+/// Deterministic Fisher-Yates shuffle (xorshift64*).
+pub(crate) fn shuffle(run: &mut [SplatRecord], seed: u64) {
+    let mut state = seed | 1;
+    for i in (1..run.len()).rev() {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let r = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        run.swap(i, (r % (i as u64 + 1)) as usize);
+    }
 }
 
 impl SplatAsset {
@@ -128,6 +151,7 @@ impl SplatAsset {
             framing_bounds: cloud.robust_bounds(0.02),
             leaves: Vec::new(),
             leaf_span: Vec::new(),
+            stream: None,
         };
         asset.finish();
         asset
@@ -171,15 +195,7 @@ impl SplatAsset {
             for slot in 0..slots {
                 let [first, count] = self.ranges[leaf as usize * slots + slot];
                 let run = &mut self.records[first as usize..(first + count) as usize];
-                let mut state = (k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ slot as u64;
-                for i in (1..run.len()).rev() {
-                    // xorshift64*
-                    state ^= state >> 12;
-                    state ^= state << 25;
-                    state ^= state >> 27;
-                    let r = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-                    run.swap(i, (r % (i as u64 + 1)) as usize);
-                }
+                shuffle(run, run_seed(k, slot));
             }
         }
     }

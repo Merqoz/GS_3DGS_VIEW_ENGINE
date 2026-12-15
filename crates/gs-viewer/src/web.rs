@@ -77,9 +77,16 @@ pub fn start() {
 }
 
 /// `?demo` and `?terrain=N` in the page URL load a scene at start-up;
-/// `?copies=N` gives it N copies.
+/// `?copies=N` gives it N copies; `?view=X,Y,Z,DIST,YAW,PITCH` sets the camera.
 fn start_items(query: &BTreeMap<String, Vec<String>>) -> Vec<StartItem> {
     let mut items = Vec::new();
+    if let Some(v) = query
+        .get("view")
+        .and_then(|v| v.first())
+        .and_then(|v| crate::parse_view(v))
+    {
+        items.push(StartItem::View(v));
+    }
     if let Some(n) = query
         .get("copies")
         .and_then(|v| v.first())

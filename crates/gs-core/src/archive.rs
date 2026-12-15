@@ -1,14 +1,18 @@
-//! File access for multi-file scenes (SOG): a zip archive held in memory, or
-//! a folder on disk. Only what SOG bundles need: stored and deflated entries,
-//! including zip64 archives.
+//! File access for multi-file scenes (SOG): a zip archive (in memory or read
+//! from disk on demand), or a folder on disk. Only what SOG bundles need:
+//! stored and deflated entries, including zip64 archives.
+//!
+//! Sources are owned and thread-safe, so a streamed scene can keep one and
+//! read more chunks later (see `crate::stream`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::LoadError;
 
 /// A set of files addressed by relative paths with `/` separators.
-pub trait FileSource: Sync {
+pub trait FileSource: Send + Sync {
     fn read(&self, path: &str) -> Result<Vec<u8>, LoadError>;
 }
 
@@ -33,9 +37,44 @@ struct ZipEntry {
     local_header: u64,
 }
 
-/// A zip archive in memory.
-pub struct ZipSource<'a> {
-    data: &'a [u8],
+/// Where an archive's bytes live.
+enum ZipData {
+    Bytes(Arc<Vec<u8>>),
+    /// Read from disk when needed (desktop), so a large archive is not held in memory.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    File(PathBuf),
+}
+
+impl ZipData {
+    fn len(&self) -> Result<u64, LoadError> {
+        match self {
+            ZipData::Bytes(b) => Ok(b.len() as u64),
+            ZipData::File(p) => Ok(std::fs::metadata(p)?.len()),
+        }
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, LoadError> {
+        match self {
+            ZipData::Bytes(b) => b
+                .get(offset as usize..offset as usize + len)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| malformed("entry out of range")),
+            ZipData::File(p) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(p)?;
+                f.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; len];
+                f.read_exact(&mut buf)
+                    .map_err(|_| malformed("entry out of range"))?;
+                Ok(buf)
+            }
+        }
+    }
+}
+
+/// A zip archive.
+pub struct ZipSource {
+    data: ZipData,
     entries: HashMap<String, ZipEntry>,
 }
 
@@ -65,58 +104,74 @@ const EOCD64: u32 = 0x0606_4b50;
 const CENTRAL: u32 = 0x0201_4b50;
 const LOCAL: u32 = 0x0403_4b50;
 
-impl<'a> ZipSource<'a> {
+impl ZipSource {
     /// True if the bytes start like a zip archive.
     pub fn looks_like_zip(data: &[u8]) -> bool {
         data.len() >= 4 && u32::from_le_bytes([data[0], data[1], data[2], data[3]]) == LOCAL
     }
 
-    pub fn new(data: &'a [u8]) -> Result<Self, LoadError> {
+    /// An archive held in memory.
+    pub fn from_bytes(data: Arc<Vec<u8>>) -> Result<Self, LoadError> {
+        Self::parse(ZipData::Bytes(data))
+    }
+
+    /// An archive on disk; entries are read when asked for.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, LoadError> {
+        Self::parse(ZipData::File(path.into()))
+    }
+
+    fn parse(data: ZipData) -> Result<Self, LoadError> {
         // End of central directory: 22 bytes plus a comment of up to 64 KiB.
-        let lowest = data.len().saturating_sub(22 + 65_535);
-        let eocd = (lowest..=data.len().saturating_sub(22))
+        let len = data.len()?;
+        let tail_len = len.min(22 + 65_535) as usize;
+        let tail_start = len - tail_len as u64;
+        let tail = data.read_at(tail_start, tail_len)?;
+        let eocd = (0..=tail.len().saturating_sub(22))
             .rev()
-            .find(|&i| u32_at(data, i).ok() == Some(EOCD))
+            .find(|&i| u32_at(&tail, i).ok() == Some(EOCD))
             .ok_or_else(|| malformed("no end-of-central-directory record"))?;
-        let mut count = u16_at(data, eocd + 10)? as u64;
-        let mut cd_size = u32_at(data, eocd + 12)? as u64;
-        let mut cd_offset = u32_at(data, eocd + 16)? as u64;
-        if (count == 0xffff || cd_size == 0xffff_ffff || cd_offset == 0xffff_ffff)
-            && eocd >= 20
-            && u32_at(data, eocd - 20)? == EOCD64_LOCATOR
+        let mut count = u16_at(&tail, eocd + 10)? as u64;
+        let mut cd_size = u32_at(&tail, eocd + 12)? as u64;
+        let mut cd_offset = u32_at(&tail, eocd + 16)? as u64;
+        let eocd_abs = tail_start + eocd as u64;
+        if (count == 0xffff || cd_size == 0xffff_ffff || cd_offset == 0xffff_ffff) && eocd_abs >= 20
         {
-            let at = u64_at(data, eocd - 20 + 8)? as usize;
-            if u32_at(data, at)? != EOCD64 {
-                return Err(malformed("bad zip64 end record"));
+            let locator = data.read_at(eocd_abs - 20, 20)?;
+            if u32_at(&locator, 0)? == EOCD64_LOCATOR {
+                let at = u64_at(&locator, 8)?;
+                let rec = data.read_at(at, 56)?;
+                if u32_at(&rec, 0)? != EOCD64 {
+                    return Err(malformed("bad zip64 end record"));
+                }
+                count = u64_at(&rec, 32)?;
+                cd_size = u64_at(&rec, 40)?;
+                cd_offset = u64_at(&rec, 48)?;
             }
-            count = u64_at(data, at + 32)?;
-            cd_size = u64_at(data, at + 40)?;
-            cd_offset = u64_at(data, at + 48)?;
         }
-        let end = cd_offset
-            .checked_add(cd_size)
-            .filter(|&e| e <= data.len() as u64)
-            .ok_or_else(|| malformed("central directory out of range"))?;
-        let mut entries = HashMap::with_capacity(count as usize);
-        let mut at = cd_offset as usize;
-        while (at as u64) < end {
-            if u32_at(data, at)? != CENTRAL {
+        if cd_offset.checked_add(cd_size).is_none_or(|e| e > len) {
+            return Err(malformed("central directory out of range"));
+        }
+        let cd = data.read_at(cd_offset, cd_size as usize)?;
+        let mut entries = HashMap::with_capacity(count.min(1 << 20) as usize);
+        let mut at = 0usize;
+        while at < cd.len() {
+            if u32_at(&cd, at)? != CENTRAL {
                 return Err(malformed("bad central directory entry"));
             }
-            let flags = u16_at(data, at + 8)?;
-            let method = u16_at(data, at + 10)?;
-            let mut compressed = u32_at(data, at + 20)? as u64;
-            let mut uncompressed = u32_at(data, at + 24)? as u64;
-            let name_len = u16_at(data, at + 28)? as usize;
-            let extra_len = u16_at(data, at + 30)? as usize;
-            let comment_len = u16_at(data, at + 32)? as usize;
-            let mut local_header = u32_at(data, at + 42)? as u64;
-            let name_bytes = data
+            let flags = u16_at(&cd, at + 8)?;
+            let method = u16_at(&cd, at + 10)?;
+            let mut compressed = u32_at(&cd, at + 20)? as u64;
+            let mut uncompressed = u32_at(&cd, at + 24)? as u64;
+            let name_len = u16_at(&cd, at + 28)? as usize;
+            let extra_len = u16_at(&cd, at + 30)? as usize;
+            let comment_len = u16_at(&cd, at + 32)? as usize;
+            let mut local_header = u32_at(&cd, at + 42)? as u64;
+            let name_bytes = cd
                 .get(at + 46..at + 46 + name_len)
                 .ok_or_else(|| malformed("truncated name"))?;
             let name = String::from_utf8_lossy(name_bytes).replace('\\', "/");
             // Zip64 sizes and offset live in extra field 0x0001.
-            let extra = data
+            let extra = cd
                 .get(at + 46 + name_len..at + 46 + name_len + extra_len)
                 .unwrap_or(&[]);
             let mut e = 0;
@@ -170,7 +225,7 @@ impl<'a> ZipSource<'a> {
     }
 }
 
-impl FileSource for ZipSource<'_> {
+impl FileSource for ZipSource {
     fn read(&self, path: &str) -> Result<Vec<u8>, LoadError> {
         let e = self
             .entries
@@ -181,26 +236,19 @@ impl FileSource for ZipSource<'_> {
                 "'{path}' is encrypted in the archive"
             )));
         }
-        let lh = e.local_header as usize;
-        if u32_at(self.data, lh)? != LOCAL {
+        let header = self.data.read_at(e.local_header, 30)?;
+        if u32_at(&header, 0)? != LOCAL {
             return Err(malformed("bad local header"));
         }
-        let start =
-            lh + 30 + u16_at(self.data, lh + 26)? as usize + u16_at(self.data, lh + 28)? as usize;
-        let raw = self
-            .data
-            .get(start..start + e.compressed as usize)
-            .ok_or_else(|| malformed("entry out of range"))?;
+        let start = e.local_header + 30 + u16_at(&header, 26)? as u64 + u16_at(&header, 28)? as u64;
+        let raw = self.data.read_at(start, e.compressed as usize)?;
         match e.method {
-            0 => Ok(raw.to_vec()),
-            8 => {
-                let out = miniz_oxide::inflate::decompress_to_vec_with_limit(
-                    raw,
-                    e.uncompressed.max(1) as usize,
-                )
-                .map_err(|err| malformed(&format!("'{path}': {err}")))?;
-                Ok(out)
-            }
+            0 => Ok(raw),
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(
+                &raw,
+                e.uncompressed.max(1) as usize,
+            )
+            .map_err(|err| malformed(&format!("'{path}': {err}"))),
             m => Err(LoadError::Unsupported(format!(
                 "'{path}' uses zip compression method {m} (only stored and deflate are supported)"
             ))),
@@ -272,7 +320,15 @@ pub(crate) mod tests {
             ("meta.json", b"x", false),
         ]);
         assert!(ZipSource::looks_like_zip(&zip));
-        let z = ZipSource::new(&zip).unwrap();
+        let z = ZipSource::from_bytes(Arc::new(zip.clone())).unwrap();
+        // The same archive read from disk.
+        let dir = std::env::temp_dir().join(format!("gs-zip-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.zip");
+        std::fs::write(&path, &zip).unwrap();
+        let on_disk = ZipSource::open(&path).unwrap();
+        assert_eq!(on_disk.read("scene/0_0/meta.json").unwrap(), big);
+        std::fs::remove_dir_all(&dir).ok();
         assert_eq!(z.read("scene/lod-meta.json").unwrap(), b"{}");
         assert_eq!(z.read("scene/0_0/meta.json").unwrap(), big);
         assert_eq!(

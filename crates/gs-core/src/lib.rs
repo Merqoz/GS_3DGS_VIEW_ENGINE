@@ -23,7 +23,9 @@ pub mod sh;
 pub mod sog;
 pub mod sort;
 pub mod splat_file;
+pub mod stream;
 pub mod synthetic;
+pub mod worker;
 
 pub use asset::{LodNode, SplatAsset};
 pub use cloud::{Aabb, CloudKind, SplatCloud};
@@ -32,6 +34,7 @@ pub use scene::{Copies, SceneObject, Transform, UpAxis};
 pub use sog::SogOptions;
 
 use std::path::Path;
+use std::sync::Arc;
 
 /// Errors produced while loading a splat or point-cloud file.
 #[derive(Debug, thiserror::Error)]
@@ -121,10 +124,7 @@ pub fn load_asset_path(
             let cloud = load_path(path, progress)?;
             Ok(SplatAsset::from_cloud(stem_of(&file_name), &cloud))
         }
-        "sog" | "zip" => {
-            let bytes = std::fs::read(path)?;
-            sog::load_zip(&stem_of(&file_name), &bytes, opts, progress)
-        }
+        "sog" | "zip" => sog::load_zip_path(path, opts, progress),
         "json" => sog::load_dir(path, opts, progress),
         other => Err(LoadError::Unsupported(format!(
             "'.{other}' files are not supported ({SUPPORTED})"
@@ -137,16 +137,16 @@ pub fn load_asset_path(
 /// must be zipped.
 pub fn load_asset_bytes(
     file_name: &str,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     opts: &SogOptions,
     progress: &dyn Fn(f32),
 ) -> Result<SplatAsset, LoadError> {
     match extension_of(file_name).as_str() {
         "ply" | "splat" => {
-            let cloud = load_bytes(file_name, bytes, progress)?;
+            let cloud = load_bytes(file_name, &bytes, progress)?;
             Ok(SplatAsset::from_cloud(stem_of(file_name), &cloud))
         }
-        "sog" | "zip" => sog::load_zip(&stem_of(file_name), bytes, opts, progress),
+        "sog" | "zip" => sog::load_zip(&stem_of(file_name), Arc::new(bytes), opts, progress),
         other => Err(LoadError::Unsupported(format!(
             "'.{other}' files are not supported here ({SUPPORTED}, zipped)"
         ))),
