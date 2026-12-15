@@ -1,5 +1,6 @@
-//! The viewer application: scene management, UI, input, sorting and the
-//! "point cloud while moving" switch.
+//! The viewer application: scene management (objects and their copies), UI,
+//! input, level of detail and sorting, and the "point cloud while moving"
+//! switch.
 
 use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,10 +13,13 @@ use web_time::{Duration, Instant};
 
 use eframe::{egui, egui_wgpu, wgpu};
 use glam::Vec3;
-use gs_core::sort::{ObjectDepth, SortJob, SortParams, SortScene, SortWorker};
-use gs_core::{Aabb, CloudKind, SceneObject, SplatCloud, UpAxis};
+use gs_core::lod::{Instance, LodParams, LodStats};
+use gs_core::sort::{SortJob, SortWorker, spawn_sort_worker};
+use gs_core::stream::{AssetPoolBases, Streamer};
+use gs_core::{Aabb, CloudKind, SceneObject, SogOptions, SplatAsset, UpAxis};
 use gs_render::{
-    DisplayMode, FrameInput, GaussianMode, ObjectInput, RenderSettings, Renderer, SceneInfo,
+    DisplayMode, FrameInput, GaussianMode, InstanceInput, RenderSettings, Renderer, SceneInfo,
+    StreamPoolRequest,
 };
 
 use crate::StartItem;
@@ -40,7 +44,7 @@ impl egui_wgpu::CallbackTrait for ResolveCallback {
     }
 }
 
-type LoadFn = Box<dyn FnOnce(&dyn Fn(f32)) -> Result<SplatCloud, String> + Send>;
+type LoadFn = Box<dyn FnOnce(&dyn Fn(f32)) -> Result<SplatAsset, String> + Send>;
 
 /// A file being loaded (or a scene being generated).
 struct LoadJob {
@@ -53,7 +57,7 @@ struct LoadJob {
 enum LoadState {
     /// Running on a background thread.
     #[cfg(not(target_arch = "wasm32"))]
-    Running(Receiver<Result<SplatCloud, String>>),
+    Running(Receiver<Result<SplatAsset, String>>),
     /// The browser has no threads here: the job runs on the main thread, once
     /// a frame showing its progress bar is on screen.
     #[cfg(target_arch = "wasm32")]
@@ -65,7 +69,7 @@ enum LoadState {
 
 impl LoadJob {
     /// The result, once the job has finished.
-    fn poll(&mut self) -> Option<Result<SplatCloud, String>> {
+    fn poll(&mut self) -> Option<Result<SplatAsset, String>> {
         match &mut self.state {
             #[cfg(not(target_arch = "wasm32"))]
             LoadState::Running(rx) => match rx.try_recv() {
@@ -91,13 +95,41 @@ impl LoadJob {
     }
 }
 
-/// Everything the draw order depends on. When this changes, a new sort is needed.
+/// Everything a draw list depends on. When this changes, a new list is needed.
 #[derive(Clone, PartialEq)]
-struct SortKey {
+struct ListKey {
     scene_gen: u64,
+    size: [u32; 2],
     view: [f32; 16],
-    objects: Vec<([f32; 16], bool)>,
-    params: SortParams,
+    /// Asset, transform, crop box and finest-detail distance of every
+    /// instance (copies of visible objects).
+    instances: Vec<(u32, [f32; 16], [f32; 6], f32)>,
+    params: LodParams,
+    /// Streamed runs on the GPU (`Streamer::generation`).
+    stream_gen: u64,
+}
+
+impl ListKey {
+    /// Equal apart from the streamed runs: the list shows this view, maybe
+    /// with less detail than is now resident.
+    fn same_view(&self, other: &ListKey) -> bool {
+        self.scene_gen == other.scene_gen
+            && self.size == other.size
+            && self.view == other.view
+            && self.instances == other.instances
+            && self.params == other.params
+    }
+
+    /// Same instances in the same order (the list's instance indices stay valid).
+    fn same_instances(&self, other: &ListKey) -> bool {
+        self.scene_gen == other.scene_gen
+            && self.instances.len() == other.instances.len()
+            && self
+                .instances
+                .iter()
+                .zip(&other.instances)
+                .all(|(a, b)| a.0 == b.0)
+    }
 }
 
 /// Shows a cheap mode while the camera moves, splats when it settles.
@@ -120,15 +152,34 @@ pub struct ViewerApp {
     uploaded_gen: u64,
     scene_info: Option<SceneInfo>,
 
-    sort_scene: Arc<SortScene>,
+    /// The uploaded assets (shared with the sort worker) and each object's index in them.
+    draw_assets: Arc<Vec<Arc<SplatAsset>>>,
+    asset_of_object: Vec<u32>,
     sorter: SortWorker,
     next_job: u64,
-    in_flight: Option<(u64, SortKey)>,
-    /// The key the uploaded draw order was computed for.
-    sorted: Option<SortKey>,
+    /// The sort running: job id, its key, and the stream pool's eviction
+    /// epoch its views were taken at.
+    in_flight: Option<(u64, ListKey, u64)>,
+    /// The key the uploaded draw list was built for.
+    sorted: Option<ListKey>,
     sort_time: Duration,
-    sorted_count: usize,
-    last_key: Option<SortKey>,
+    list_stats: LodStats,
+    last_key: Option<ListKey>,
+    /// Most splats drawn per frame, all objects and copies together.
+    budget: u32,
+    /// Wanted splats per pixel of projected area (the budget may lower it).
+    detail: f32,
+    /// How much of a streamed SOG scene to load.
+    sog: SogOptions,
+    /// Streams the levels of SOG scenes that were not loaded, near the camera.
+    streamer: Option<Streamer>,
+    /// Records the GPU keeps for streamed levels (0 = no streaming).
+    stream_pool_records: u32,
+    ctx: egui::Context,
+    /// Copies given to newly loaded objects (`--copies` / `?copies=`).
+    new_object_copies: u32,
+    /// Camera to use once the first object is in (`--view` / `?view=`).
+    pending_view: Option<[f32; 6]>,
 
     camera: OrbitCamera,
     fly_speed: f32,
@@ -172,7 +223,7 @@ impl ViewerApp {
         log::info!("GPU: {adapter}");
 
         let ctx = cc.egui_ctx.clone();
-        let sorter = SortWorker::spawn(move || ctx.request_repaint());
+        let sorter = spawn_sort_worker(move || ctx.request_repaint());
         #[cfg(target_arch = "wasm32")]
         let incoming = mpsc::channel();
         #[cfg(target_arch = "wasm32")]
@@ -188,14 +239,33 @@ impl ViewerApp {
             scene_gen: 0,
             uploaded_gen: 0,
             scene_info: None,
-            sort_scene: Arc::new(SortScene::default()),
+            draw_assets: Arc::new(Vec::new()),
+            asset_of_object: Vec::new(),
             sorter,
             next_job: 1,
             in_flight: None,
             sorted: None,
             sort_time: Duration::ZERO,
-            sorted_count: 0,
+            list_stats: LodStats::default(),
             last_key: None,
+            // The browser sorts on its only thread, so it starts with a smaller budget.
+            budget: if cfg!(target_arch = "wasm32") {
+                1_500_000
+            } else {
+                2_500_000
+            },
+            detail: 1.0,
+            sog: SogOptions::default(),
+            streamer: None,
+            // Browsers have less memory to spare.
+            stream_pool_records: if cfg!(target_arch = "wasm32") {
+                1_000_000
+            } else {
+                2_000_000
+            },
+            ctx: cc.egui_ctx.clone(),
+            new_object_copies: 1,
+            pending_view: None,
             camera: OrbitCamera::default(),
             fly_speed: 1.0,
             settings: RenderSettings::default(),
@@ -225,6 +295,8 @@ impl ViewerApp {
                 StartItem::File(f) => app.load_file(&cc.egui_ctx, f),
                 StartItem::Demo => app.load_demo(&cc.egui_ctx),
                 StartItem::Terrain(n) => app.load_terrain(&cc.egui_ctx, n),
+                StartItem::Copies(n) => app.new_object_copies = n.clamp(1, 10_000),
+                StartItem::View(v) => app.pending_view = Some(v),
             }
         }
         Ok(app)
@@ -235,7 +307,10 @@ impl ViewerApp {
             ctx,
             "Demo scene".into(),
             UpAxis::PosY,
-            Box::new(|_| Ok(gs_core::synthetic::demo_scene())),
+            Box::new(|_| {
+                let cloud = gs_core::synthetic::demo_scene();
+                Ok(SplatAsset::from_cloud("Demo scene", &cloud))
+            }),
         );
     }
 
@@ -244,7 +319,10 @@ impl ViewerApp {
             ctx,
             format!("Terrain ({})", fmt_count(n)),
             UpAxis::PosY,
-            Box::new(move |_| Ok(gs_core::synthetic::terrain(n))),
+            Box::new(move |_| {
+                let cloud = gs_core::synthetic::terrain(n);
+                Ok(SplatAsset::from_cloud("Terrain", &cloud))
+            }),
         );
     }
 
@@ -290,12 +368,14 @@ impl ViewerApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        let sog = self.sog;
         self.start_job(
             ctx,
             name,
             UpAxis::NegY,
             Box::new(move |progress| {
-                gs_core::load_path(&path, progress).map_err(|e| format!("{}: {e}", path.display()))
+                gs_core::load_asset_path(&path, &sog, progress)
+                    .map_err(|e| format!("{}: {e}", path.display()))
             }),
         );
     }
@@ -304,12 +384,13 @@ impl ViewerApp {
     #[cfg(target_arch = "wasm32")]
     fn load_bytes(&mut self, ctx: &egui::Context, name: String, bytes: Vec<u8>) {
         let file_name = name.clone();
+        let sog = self.sog;
         self.start_job(
             ctx,
             name,
             UpAxis::NegY,
             Box::new(move |progress| {
-                gs_core::load_bytes(&file_name, &bytes, progress)
+                gs_core::load_asset_bytes(&file_name, bytes, &sog, progress)
                     .map_err(|e| format!("{file_name}: {e}"))
             }),
         );
@@ -318,7 +399,10 @@ impl ViewerApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn open_dialog(&mut self, ctx: &egui::Context) {
         if let Some(paths) = rfd::FileDialog::new()
-            .add_filter("Splats and point clouds", &["ply", "splat"])
+            .add_filter(
+                "Splats, point clouds and SOG scenes",
+                &["ply", "splat", "sog", "zip", "json"],
+            )
             .add_filter("All files", &["*"])
             .pick_files()
         {
@@ -356,18 +440,27 @@ impl ViewerApp {
             };
             let job = self.loads.remove(i);
             match result {
-                Ok(cloud) if cloud.is_empty() => {
+                Ok(asset) if asset.is_empty() => {
                     self.message(format!("{}: the file contains no splats", job.name))
                 }
-                Ok(cloud) => self.add_object(job.name, job.up_axis, cloud),
+                Ok(asset) => self.add_object(job.name, job.up_axis, asset),
                 Err(e) => self.message(e),
             }
         }
     }
 
-    fn add_object(&mut self, name: String, up_axis: UpAxis, cloud: SplatCloud) {
-        let mut object = SceneObject::new(self.next_id, name, Arc::new(cloud));
+    fn add_object(&mut self, name: String, up_axis: UpAxis, asset: SplatAsset) {
+        if !asset.skipped_levels.is_empty() {
+            log::info!(
+                "{name}: loaded detail levels {:?}; finer levels {:?} skipped to stay under {} splats",
+                asset.levels,
+                asset.skipped_levels,
+                fmt_count(self.sog.max_splats)
+            );
+        }
+        let mut object = SceneObject::new(self.next_id, name, Arc::new(asset));
         object.transform.up_axis = up_axis;
+        object.copies.count = self.new_object_copies;
         self.next_id += 1;
         let first = self.objects.is_empty();
         self.selected = Some(object.id);
@@ -375,7 +468,31 @@ impl ViewerApp {
         self.scene_gen += 1;
         if first {
             self.frame_all();
+            if let Some(v) = self.pending_view.take() {
+                self.set_view(v);
+            }
         }
+    }
+
+    /// Orbit centre x, y, z, distance, yaw and pitch (degrees).
+    fn view_values(&self) -> [f32; 6] {
+        let c = &self.camera;
+        [
+            c.target.x,
+            c.target.y,
+            c.target.z,
+            c.distance,
+            c.yaw.to_degrees(),
+            c.pitch.to_degrees(),
+        ]
+    }
+
+    fn set_view(&mut self, v: [f32; 6]) {
+        let c = &mut self.camera;
+        c.target = Vec3::new(v[0], v[1], v[2]);
+        c.distance = v[3].max(1e-4);
+        c.yaw = v[4].to_radians();
+        c.pitch = v[5].to_radians().clamp(-1.55, 1.55);
     }
 
     fn message(&mut self, msg: String) {
@@ -418,70 +535,181 @@ impl ViewerApp {
     // ------------------------------------------------------------ sorting --
 
     fn upload_scene(&mut self) {
-        let clouds: Vec<&SplatCloud> = self.objects.iter().map(|o| o.cloud.as_ref()).collect();
-        match self.renderer.upload_scene(&clouds) {
+        // Objects may share an asset; upload each asset once.
+        let mut assets: Vec<Arc<SplatAsset>> = Vec::new();
+        self.asset_of_object = self
+            .objects
+            .iter()
+            .map(|o| {
+                let k = assets
+                    .iter()
+                    .position(|a| Arc::ptr_eq(a, &o.asset))
+                    .unwrap_or_else(|| {
+                        assets.push(o.asset.clone());
+                        assets.len() - 1
+                    });
+                k as u32
+            })
+            .collect();
+        let refs: Vec<&SplatAsset> = assets.iter().map(|a| a.as_ref()).collect();
+        // Room for streamed levels if any asset has some.
+        let streams: Vec<_> = assets.iter().filter_map(|a| a.stream.as_ref()).collect();
+        let request =
+            (!streams.is_empty() && self.stream_pool_records > 0).then(|| StreamPoolRequest {
+                records: self.stream_pool_records,
+                palette_slots: streams
+                    .iter()
+                    .map(|s| s.chunks.len() as u32)
+                    .sum::<u32>()
+                    .min(64),
+                rows_per_palette: streams
+                    .iter()
+                    .map(|s| s.max_palette_rows)
+                    .max()
+                    .unwrap_or(0)
+                    .max(1),
+            });
+        self.streamer = None;
+        match self.renderer.upload_scene(&refs, request) {
             Ok(info) => self.scene_info = Some(info),
             Err(e) => {
                 self.scene_info = None;
                 self.message(e.to_string());
             }
         }
-        self.sort_scene = Arc::new(SortScene::new(
-            self.objects.iter().map(|o| o.cloud.clone()).collect(),
-        ));
+        if let Some(pool) = self.renderer.stream_pool() {
+            let bases = (0..assets.len())
+                .map(|i| {
+                    let [records, rows] = self.renderer.asset_bases(i).unwrap_or_default();
+                    AssetPoolBases {
+                        records: pool.record_start - records,
+                        sh_rows: pool.sh_start - rows,
+                    }
+                })
+                .collect();
+            let ctx = self.ctx.clone();
+            // Decoded chunks kept for when the camera comes back.
+            let cache = if cfg!(target_arch = "wasm32") { 1 } else { 3 };
+            self.streamer = Some(Streamer::new(
+                pool.layout,
+                assets.clone(),
+                bases,
+                cache,
+                move || ctx.request_repaint(),
+            ));
+        } else if request.is_some() && self.scene_info.is_some() {
+            self.message(
+                "no GPU room for streaming finer levels; lower \"Load SOG scenes up to\"".into(),
+            );
+        }
+        self.draw_assets = Arc::new(assets);
         self.uploaded_gen = self.scene_gen;
         self.sorted = None;
-        self.sorted_count = 0;
+        self.list_stats = LodStats::default();
     }
 
-    fn sort_key(&self, frame: &FrameInput, objects: &[ObjectInput]) -> SortKey {
-        SortKey {
+    /// Every copy of every visible object, in a stable order.
+    fn instances(&self) -> Vec<Instance> {
+        let mut out = Vec::new();
+        for (k, o) in self.objects.iter().enumerate() {
+            if !o.visible {
+                continue;
+            }
+            let asset = self.asset_of_object.get(k).copied().unwrap_or(u32::MAX);
+            out.extend(o.instance_matrices().map(|model| Instance {
+                asset,
+                model,
+                crop: o.crop,
+                fine_distance: o.fine_distance,
+            }));
+        }
+        out.truncate(gs_core::lod::MAX_INSTANCES);
+        out
+    }
+
+    fn lod_params(&self, sort: bool) -> LodParams {
+        LodParams {
+            budget: self.budget.min(self.renderer.max_draw_entries()),
+            detail: self.detail,
+            min_opacity: self.settings.opacity_cutoff,
+            density: self.settings.density,
+            sort,
+            ..Default::default()
+        }
+    }
+
+    fn list_key(&self, frame: &FrameInput, instances: &[Instance], sort: bool) -> ListKey {
+        ListKey {
             scene_gen: self.scene_gen,
+            size: frame.size,
             view: frame.view.to_cols_array(),
-            objects: objects
+            instances: instances
                 .iter()
-                .map(|o| (o.model.to_cols_array(), o.visible))
+                .map(|i| {
+                    let c = i.crop.map_or([0.0; 6], |c| {
+                        [c.min.x, c.min.y, c.min.z, c.max.x, c.max.y, c.max.z]
+                    });
+                    (i.asset, i.model.to_cols_array(), c, i.fine_distance)
+                })
                 .collect(),
-            params: SortParams {
-                min_opacity: self.settings.opacity_cutoff,
-                density: self.settings.density,
-                near: frame.near,
-            },
+            params: self.lod_params(sort),
+            stream_gen: self.streamer.as_ref().map_or(0, |s| s.generation()),
         }
     }
 
     fn poll_sort(&mut self) {
         if let Some(out) = self.sorter.poll()
-            && let Some((id, key)) = self.in_flight.take()
+            && let Some((id, key, epoch)) = self.in_flight.take()
             && id == out.id
             && key.scene_gen == self.uploaded_gen
         {
-            self.renderer.upload_order(&out.indices);
-            self.sorted_count = out.indices.len();
+            // Pool blocks freed since the sort started may hold other
+            // splats now: such a list is dropped (a new one follows, as
+            // the stream generation moved on too).
+            if self
+                .streamer
+                .as_ref()
+                .is_some_and(|s| s.eviction_epoch() != epoch)
+            {
+                return;
+            }
+            self.renderer.upload_draw_list(&out.list.entries);
+            self.list_stats = out.list.stats;
             self.sorted = Some(key);
             self.sort_time = out.elapsed;
+            if let Some(s) = &mut self.streamer {
+                s.plan(&out.list.wanted);
+            }
         }
     }
 
-    fn submit_sort(&mut self, key: &SortKey, frame: &FrameInput, objects: &[ObjectInput]) {
+    /// Takes finished chunks into the stream pool and starts the next.
+    fn update_streaming(&mut self) {
+        if let Some(s) = &mut self.streamer {
+            let writes = s.update();
+            if !writes.is_empty() {
+                self.renderer.write_stream(&writes);
+            }
+        }
+    }
+
+    fn submit_sort(&mut self, key: &ListKey, frame: &FrameInput, instances: &[Instance]) {
         let id = self.next_job;
+        let (streams, epoch) = match &mut self.streamer {
+            Some(s) => (s.views(), s.eviction_epoch()),
+            None => (Arc::default(), 0),
+        };
         let job = SortJob {
             id,
-            scene: self.sort_scene.clone(),
-            objects: objects
-                .iter()
-                .enumerate()
-                .map(|(k, o)| ObjectDepth {
-                    object: k,
-                    depth_row: frame.depth_row(&o.model),
-                    visible: o.visible,
-                })
-                .collect(),
+            assets: self.draw_assets.clone(),
+            streams,
+            instances: instances.to_vec(),
+            view: frame.lod_view(),
             params: key.params,
         };
         if self.sorter.submit(job) {
             self.next_job += 1;
-            self.in_flight = Some((id, key.clone()));
+            self.in_flight = Some((id, key.clone(), epoch));
         }
     }
 
@@ -620,47 +848,66 @@ impl ViewerApp {
             (rect.height() * ppp).round().max(1.0) as u32,
         ];
         let frame = self.camera.frame_input(size);
-        let objects: Vec<ObjectInput> = self
-            .objects
-            .iter()
-            .map(|o| ObjectInput {
-                model: o.transform.matrix(),
-                visible: o.visible,
-            })
-            .collect();
+        let instances = self.instances();
 
-        // Motion detection: anything that changes the draw order counts.
-        let key = self.sort_key(&frame, &objects);
-        if steering || self.last_key.as_ref() != Some(&key) {
+        // Motion detection: anything that changes the draw list counts.
+        let probe = self.list_key(&frame, &instances, true);
+        let changed = self.last_key.as_ref().is_none_or(|k| {
+            k.view != probe.view || k.instances != probe.instances || k.size != probe.size
+        });
+        if steering || changed {
             self.last_motion = Instant::now();
         }
-        self.last_key = Some(key.clone());
+        self.last_key = Some(probe);
         let moving = self.last_motion.elapsed() < self.motion.settle;
 
         self.poll_sort();
-        // While the motion switch shows points, skip sorting (saves CPU on laptops).
-        let wants_sort = self.settings.mode.needs_sort() && !(self.motion.enabled && moving);
-        let in_flight_matches = self.in_flight.as_ref().is_some_and(|(_, k)| *k == key);
-        if wants_sort
-            && self.sorted.as_ref() != Some(&key)
+        self.update_streaming();
+        // Splats need a back-to-front list; the point modes (and the motion
+        // switch while moving) only need the level-of-detail selection.
+        let point_mode_now =
+            self.settings.mode != DisplayMode::Splats || (self.motion.enabled && moving);
+        let key = self.list_key(&frame, &instances, !point_mode_now);
+        // A list built for other instances must not be drawn with these.
+        if self
+            .sorted
+            .as_ref()
+            .is_some_and(|k| !k.same_instances(&key))
+        {
+            self.renderer.upload_draw_list(&[]);
+            self.sorted = None;
+            self.list_stats = LodStats::default();
+        }
+        let in_flight_matches = self.in_flight.as_ref().is_some_and(|(_, k, _)| *k == key);
+        if self.sorted.as_ref() != Some(&key)
             && !in_flight_matches
             && !self.sorter.is_busy()
-            && !self.objects.is_empty()
+            && !instances.is_empty()
+            && self.scene_info.is_some()
         {
-            self.submit_sort(&key, &frame, &objects);
+            self.submit_sort(&key, &frame, &instances);
         }
-        let sorted_now = self.sorted.as_ref() == Some(&key);
+        let current = self.sorted.as_ref() == Some(&key);
+        // Streamed detail arriving does not count as the view being stale.
+        let current_view = self.sorted.as_ref().is_some_and(|k| k.same_view(&key));
+        let list_sorted = self.sorted.as_ref().is_some_and(|k| k.params.sort);
 
         let mode = if self.settings.mode == DisplayMode::Splats
-            && self.motion.enabled
-            && (moving || !sorted_now)
+            && ((self.motion.enabled && (moving || !current_view)) || !list_sorted)
         {
             self.motion.mode
         } else {
             self.settings.mode
         };
         let settings = self.effective_settings(mode);
-        let stats = self.renderer.render(&frame, &settings, &objects);
+        let gpu_instances: Vec<InstanceInput> = instances
+            .iter()
+            .map(|i| InstanceInput {
+                asset: i.asset,
+                model: i.model,
+            })
+            .collect();
+        let stats = self.renderer.render(&frame, &settings, &gpu_instances);
         self.shown_mode = mode;
         self.drawn = stats.instances;
 
@@ -677,10 +924,11 @@ impl ViewerApp {
         }
         self.viewport_overlays(ui, rect, mode);
 
-        let waiting_for_sort = wants_sort && !sorted_now;
+        let waiting_for_list = !current && !instances.is_empty();
         if moving
-            || waiting_for_sort
+            || waiting_for_list
             || self.sorter.is_busy()
+            || self.streamer.as_ref().is_some_and(|s| s.is_busy())
             || !self.loads.is_empty()
             || self.continuous
         {
@@ -695,7 +943,8 @@ impl ViewerApp {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop .ply or .splat files here\nor use Open… / Demo scene in the panel",
+                "Drop .ply, .splat or .sog files (or a zipped SOG scene) here\n\
+                 or use Open… / Demo scene in the panel",
                 egui::FontId::proportional(18.0),
                 text_color,
             );
@@ -808,7 +1057,12 @@ impl ViewerApp {
                 ui.checkbox(&mut o.visible, "").on_hover_text("Show / hide");
                 if ui
                     .selectable_label(*selected == Some(o.id), &o.name)
-                    .on_hover_text(format!("{} splats", fmt_count(o.cloud.len())))
+                    .on_hover_text(format!(
+                        "{} splats × {} cop{}",
+                        fmt_count(o.asset.len()),
+                        o.copies.count,
+                        if o.copies.count == 1 { "y" } else { "ies" }
+                    ))
                     .clicked()
                 {
                     *selected = Some(o.id);
@@ -835,16 +1089,120 @@ impl ViewerApp {
             .find(|o| Some(o.id) == self.selected)
         {
             ui.separator();
-            let kind = match o.cloud.kind {
+            let kind = match o.asset.kind {
                 CloudKind::Gaussian => "Gaussian splats",
                 CloudKind::PointCloud => "point cloud",
             };
             ui.label(egui::RichText::new(&o.name).strong());
             ui.weak(format!(
                 "{kind} · {} splats · SH degree {}",
-                fmt_count(o.cloud.len()),
-                o.cloud.sh_degree
+                fmt_count(o.asset.len()),
+                o.asset.sh_degree
             ));
+            if o.asset.level_count() > 1 || !o.asset.skipped_levels.is_empty() {
+                let sizes: Vec<String> = o
+                    .asset
+                    .levels
+                    .iter()
+                    .zip(o.asset.level_sizes())
+                    .map(|(l, n)| format!("L{l} {}", fmt_short(n as usize)))
+                    .collect();
+                let skipped = if o.asset.skipped_levels.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · finer levels {:?} not loaded", o.asset.skipped_levels)
+                };
+                ui.weak(format!("Detail levels: {}{skipped}", sizes.join(", ")));
+            }
+            if let Some(stream) = &o.asset.stream {
+                let mut on = o.fine_distance > 0.0;
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut on, "Finest detail within")
+                        .on_hover_text(
+                            "The finer levels that were not loaded are streamed in, piece by \
+                             piece, for the parts of this object this close to the camera, \
+                             and dropped again when you move away.",
+                        )
+                        .changed()
+                    {
+                        o.fine_distance = if on {
+                            (o.local_bounds.radius() * o.transform.scale * 0.1).max(1e-3)
+                        } else {
+                            0.0
+                        };
+                    }
+                    if on {
+                        ui.add(
+                            egui::DragValue::new(&mut o.fine_distance)
+                                .speed(radius as f64 * 0.002)
+                                .range(1e-3..=1e7)
+                                .suffix(" m"),
+                        );
+                    }
+                });
+                let levels: Vec<String> = stream.levels.iter().map(|l| format!("L{l}")).collect();
+                ui.weak(format!(
+                    "Streamable: {} ({} splats, read from the file when needed)",
+                    levels.join(", "),
+                    fmt_short(stream.total_splats() as usize)
+                ));
+            }
+            ui.horizontal(|ui| {
+                ui.label("Copies");
+                ui.add(
+                    egui::DragValue::new(&mut o.copies.count)
+                        .range(1..=10_000)
+                        .speed(1.0),
+                )
+                .on_hover_text(
+                    "Instances of this object on a grid. They share the splat data; \
+                     the level of detail and the splat budget keep the frame cost bounded.",
+                );
+                for n in [1, 100, 500] {
+                    if ui.small_button(n.to_string()).clicked() {
+                        o.copies.count = n;
+                    }
+                }
+            });
+            let mut crop_on = o.crop.is_some();
+            if ui
+                .checkbox(&mut crop_on, "Crop to the main area")
+                .on_hover_text(
+                    "Draw only the splats inside a box (asset coordinates). Starts around \
+                     the bulk of the splats, so sky domes and stray splats of scans go away.",
+                )
+                .changed()
+            {
+                o.crop = crop_on.then(|| o.main_area_crop());
+            }
+            if let Some(c) = &mut o.crop {
+                let speed = (c.size().max_element() as f64 * 0.003).max(1e-4);
+                for (label, v) in [("Min", &mut c.min), ("Max", &mut c.max)] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        ui.add(egui::DragValue::new(&mut v.x).speed(speed).prefix("x "));
+                        ui.add(egui::DragValue::new(&mut v.y).speed(speed).prefix("y "));
+                        ui.add(egui::DragValue::new(&mut v.z).speed(speed).prefix("z "));
+                    });
+                }
+            }
+            ui.horizontal(|ui| {
+                let mut auto = o.copies.spacing <= 0.0;
+                if ui.checkbox(&mut auto, "Auto spacing").changed() {
+                    o.copies.spacing = if auto { 0.0 } else { o.copy_spacing() };
+                }
+                if !auto {
+                    ui.add(
+                        egui::DragValue::new(&mut o.copies.spacing)
+                            .speed(radius as f64 * 0.005)
+                            .range(1e-3..=1e7)
+                            .suffix(" m"),
+                    );
+                } else {
+                    ui.weak(format!("{:.1} m", o.copy_spacing()));
+                }
+            });
             let t = &mut o.transform;
             egui::ComboBox::from_label("Up axis")
                 .selected_text(t.up_axis.label())
@@ -899,7 +1257,10 @@ impl ViewerApp {
                         ..Default::default()
                     };
                 }
-                frame_clicked = ui.button("Frame").clicked();
+                frame_clicked = ui
+                    .button("Frame")
+                    .on_hover_text("Frame this object and all its copies")
+                    .clicked();
             });
             if frame_clicked {
                 frame_this = Some(o.world_bounds());
@@ -952,6 +1313,73 @@ impl ViewerApp {
         ui.add(
             egui::Slider::new(&mut self.settings.solid_scale, 0.1..=1.0).text("Solid core size"),
         );
+
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Level of detail").strong());
+        let max = self.renderer.max_draw_entries().clamp(250_000, 16_000_000);
+        ui.add(
+            egui::Slider::new(&mut self.budget, 100_000..=max)
+                .logarithmic(true)
+                .text("Splat budget")
+                .custom_formatter(|v, _| fmt_short(v as usize)),
+        )
+        .on_hover_text(
+            "Most splats drawn per frame, all objects and copies together. \
+             Near parts get the detail first; far copies are thinned.",
+        );
+        ui.add(
+            egui::Slider::new(&mut self.detail, 0.02..=4.0)
+                .logarithmic(true)
+                .text("Detail"),
+        )
+        .on_hover_text(
+            "Splats wanted per pixel of screen area. The budget can lower it; \
+             lower values draw coarser levels sooner.",
+        );
+        ui.checkbox(&mut self.settings.lod_colors, "Colour by detail level")
+            .on_hover_text(
+                "By the level numbers in the file: red = L0 (finest), then orange, yellow, \
+                 green, blue. Streamed detail shows as the finer colours.",
+            );
+        let mut load = self.sog.max_splats;
+        egui::ComboBox::from_label("Load SOG scenes up to")
+            .selected_text(fmt_short(load))
+            .show_ui(ui, |ui| {
+                for n in [2_500_000, 5_000_000, 10_000_000, 20_000_000, 40_000_000] {
+                    ui.selectable_value(&mut load, n, fmt_short(n));
+                }
+            })
+            .response
+            .on_hover_text(
+                "Streamed SOG (lod-meta.json) scenes: finer levels are loaded only while \
+                 the total stays under this. Applies to the next file you open.",
+            );
+        self.sog.max_splats = load;
+        let mut pool = self.stream_pool_records;
+        let label = |n: u32| {
+            if n == 0 {
+                "off".to_string()
+            } else {
+                format!("{} splats", fmt_short(n as usize))
+            }
+        };
+        egui::ComboBox::from_label("Streaming room")
+            .selected_text(label(pool))
+            .show_ui(ui, |ui| {
+                for n in [0, 500_000, 1_000_000, 2_000_000, 4_000_000] {
+                    ui.selectable_value(&mut pool, n, label(n));
+                }
+            })
+            .response
+            .on_hover_text(
+                "GPU memory kept for the finer levels streamed in near the camera \
+                 (40 bytes per splat, plus the same in RAM). Changing it uploads the \
+                 scene again.",
+            );
+        if pool != self.stream_pool_records {
+            self.stream_pool_records = pool;
+            self.scene_gen += 1;
+        }
     }
 
     fn look_section(&mut self, ui: &mut egui::Ui) {
@@ -1069,6 +1497,19 @@ impl ViewerApp {
                 self.frame_all();
             }
         });
+        // The view as text, for `--view` / `?view=` (to come back to it or share it).
+        let text = self.view_values().map(|x| format!("{x:.3}")).join(",");
+        ui.horizontal(|ui| {
+            ui.weak(format!("View: {text}"))
+                .on_hover_text("Orbit centre x, y, z, distance, yaw and pitch (degrees)");
+            if ui
+                .small_button("Copy")
+                .on_hover_text("Copy for --view on the command line or ?view= in the page URL")
+                .clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+            }
+        });
     }
 
     fn stats_section(&mut self, ui: &mut egui::Ui) {
@@ -1086,9 +1527,16 @@ impl ViewerApp {
         }
         ui.checkbox(&mut self.continuous, "Redraw continuously (benchmark)");
         if let Some(info) = self.scene_info {
+            let copies: u32 = self
+                .objects
+                .iter()
+                .filter(|o| o.visible)
+                .map(|o| o.copies.count)
+                .sum();
             ui.label(format!(
-                "Scene: {} objects · {} splats",
-                info.objects,
+                "Scene: {} objects · {} copies · {} splats stored",
+                self.objects.len(),
+                copies,
                 fmt_count(info.splats as usize)
             ));
             ui.label(format!(
@@ -1102,11 +1550,71 @@ impl ViewerApp {
             self.shown_mode.label(),
             fmt_count(self.drawn as usize)
         ));
+        let s = self.list_stats;
         ui.label(format!(
-            "Sort: {:.1} ms · {} splats in order",
+            "LOD + sort: {:.1} ms · {} splats · detail {:.2}",
             self.sort_time.as_secs_f64() * 1000.0,
-            fmt_count(self.sorted_count)
+            fmt_count(s.splats as usize),
+            s.detail
         ));
+        ui.label(format!(
+            "Copies in view: {} of {} · {} tree nodes",
+            s.instances_in_view, s.instances, s.nodes
+        ));
+        // Stats are per level as numbered in the files (L0 = finest).
+        let levels = self
+            .draw_assets
+            .iter()
+            .flat_map(|a| {
+                let streamed = a.stream.iter().flat_map(|s| s.levels.iter());
+                a.levels.iter().chain(streamed).copied()
+            })
+            .max()
+            .map_or(1, |l| l as usize + 1)
+            .min(8);
+        if levels > 1 || s.thinned > 0 {
+            let per: Vec<String> = s.per_level[..levels]
+                .iter()
+                .map(|&n| fmt_short(n as usize))
+                .collect();
+            ui.label(format!(
+                "Per level (L0 first): {} · thinned {}",
+                per.join(" / "),
+                fmt_short(s.thinned as usize)
+            ));
+        }
+        if let Some(st) = self.streamer.as_ref().map(|st| st.stats()) {
+            let mb =
+                |blocks: u32| blocks as f64 * gs_core::stream::BLOCK as f64 * 40.0 / 1_048_576.0;
+            let loading = if st.queued > 0 {
+                format!(" · loading {} chunk(s)", st.queued)
+            } else {
+                String::new()
+            };
+            ui.label(format!(
+                "Streamed: {} pieces · {} splats · {:.0} of {:.0} MB{loading}",
+                st.pool.runs,
+                fmt_short(st.pool.splats as usize),
+                mb(st.pool.blocks_used),
+                mb(st.pool.blocks)
+            ));
+            ui.label(format!(
+                "Streamed drawn: {} · pieces wanted {} ({} still coarser: loading or no room)",
+                fmt_short(s.streamed as usize),
+                s.stream_wanted,
+                s.stream_missing
+            ));
+            if st.chunks_decoded > 0 {
+                ui.weak(format!(
+                    "Chunks decoded: {} ({:.0} ms each on average)",
+                    st.chunks_decoded,
+                    st.decode_time.as_secs_f64() * 1000.0 / st.chunks_decoded as f64
+                ));
+            }
+            if let Some(e) = &st.last_error {
+                ui.colored_label(egui::Color32::from_rgb(230, 120, 80), e);
+            }
+        }
     }
 }
 
@@ -1136,6 +1644,22 @@ impl eframe::App for ViewerApp {
                 egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
             });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui, dt.min(0.1)));
+    }
+}
+
+/// 1.5M, 250k, 999.
+fn fmt_short(n: usize) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1e6;
+        if m >= 10.0 || (m - m.round()).abs() < 0.05 {
+            format!("{:.0}M", m)
+        } else {
+            format!("{:.1}M", m)
+        }
+    } else if n >= 1_000 {
+        format!("{}k", n / 1000)
+    } else {
+        n.to_string()
     }
 }
 

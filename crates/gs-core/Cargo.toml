@@ -1,6 +1,6 @@
 [package]
 name = "gs-core"
-description = "Splat data model, file formats (PLY, .splat) and depth sorting for the GS 3DGS view engine"
+description = "Splat data model, file formats (PLY, .splat, SOG), level of detail and depth sorting for the GS 3DGS view engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,9 @@ glam.workspace = true
 thiserror.workspace = true
 log.workspace = true
 web-time.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image-webp.workspace = true
+miniz_oxide.workspace = true

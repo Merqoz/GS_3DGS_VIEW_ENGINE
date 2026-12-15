@@ -11,12 +11,14 @@ struct Globals {
     focal: vec4<f32>,
     // splat scale, de-spike max stretch (0 = off), sharpness, max size factor (0 = off)
     shape: vec4<f32>,
-    // opacity cutoff, density, point size (px), point min opacity
+    // opacity cutoff, unused, point size (px), point min opacity
     style: vec4<f32>,
     // solid scale, near plane, unused, unused
     misc: vec4<f32>,
-    // splat count, SH degree to evaluate, SH words per splat, flags
+    // draw-list entries, SH degree to evaluate, SH words per row, flags
     counts: vec4<u32>,
+    // records per splat page, page count, unused, unused
+    pages: vec4<u32>,
 };
 
 const FLAG_NORMALIZED_KERNEL: u32 = 1u;
@@ -25,6 +27,7 @@ const FLAG_ALPHA_CLIP: u32 = 4u;
 const FLAG_AA_COMPENSATION: u32 = 8u;
 const FLAG_LINEAR_OUTPUT: u32 = 16u;
 const FLAG_USE_SH: u32 = 32u;
+const FLAG_LOD_COLORS: u32 = 64u;
 
 // Result of the preprocess pass, one per splat (in file order).
 struct Projected {

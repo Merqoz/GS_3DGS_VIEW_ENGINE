@@ -11,13 +11,31 @@ scenes with many objects.
 ([with the demo scene](https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/?demo)). It needs a browser
 with WebGPU; see [In the browser](#in-the-browser).
 
-## Status: milestone 1 – the viewer
+## Status: milestone 2 – many objects
 
 What works today:
 
 - **Formats:** 3DGS `.ply` (binary or ASCII, SH degree 0–3), plain coloured point-cloud `.ply`,
-  and antimatter15 `.splat`. Load several files at once; each becomes an object with its own
-  transform, visibility and up axis.
+  antimatter15 `.splat`, and PlayCanvas **SOG** (version 2 and 3, as a `.sog` bundle, a zip or a
+  folder) including **Streamed SOG** scenes with their level-of-detail tree (`lod-meta.json`,
+  e.g. SuperSplat / splat-transform LOD exports). Load several files at once; each becomes an
+  object with its own transform, visibility and up axis.
+- **Copies (instances):** give any object a grid of copies, from 1 to 10,000. Copies share one
+  set of splat data on the GPU, so 500 copies of a 9-million-splat scan cost the same memory as
+  one.
+- **Level of detail with a splat budget:** every frame, each copy picks the detail its screen
+  size needs from the scene's LOD tree (or by thinning, for plain PLY files), and one budget
+  (2.5 million splats by default) is shared by everything in view. Near copies get the detail
+  first; copies outside the view cost nothing. *Colour by detail level* shows the choice.
+- **Finest detail up close (streaming):** a Streamed SOG scene loads only the levels that fit
+  *Load SOG scenes up to* (10M splats by default). The finer levels stay in the file and are
+  streamed in, piece by piece (one piece = one leaf of the LOD tree), only for the parts of the
+  object within *Finest detail within* of the camera (a tenth of the object's size by default),
+  nearest first. They go into a fixed GPU pool (*Streaming room*, 2M splats on the desktop) and
+  make room again when you move away. For the Dolores scan this brings the 10M-splat finest level
+  in where you look, without holding all 19.4M splats in memory.
+- **Crop to the main area:** per object, draw only the splats inside a box. Scans usually carry
+  a sky dome and stray splats around the site, which add up once an object is repeated.
 - **Display modes:** Gaussian splats, Solid (opaque discs, depth-tested) and Point cloud.
 - **Point cloud while moving (`M`):** while the camera moves the view switches to points (no
   sorting needed), and back to splats the moment you stop and the sort for the new view is
@@ -33,7 +51,9 @@ What works today:
   up by default. Camera clipping fits the scene automatically (reverse-Z, infinite far plane).
   SH memory is reduced automatically when the GPU runs out of buffer space.
 - **Background loading** with progress, drag and drop, screenshots, and a 1M-splat generated
-  terrain for benchmarking.
+  terrain for benchmarking. `gs-viewer --copies 500 scene.zip` opens a scene with 500 copies;
+  `--view X,Y,Z,DISTANCE,YAW,PITCH` (or `?view=` in the browser) opens it at a viewpoint, as
+  shown and copied under *Camera*.
 - **Runs in the browser too** (WebAssembly + WebGPU), published with GitHub Pages.
 
 ## Quick start
@@ -83,6 +103,9 @@ Differences from the desktop app:
   of each frame while you move. On big scenes, **M** (point cloud while moving) keeps it smooth.
 - Files up to 1.5 GB (the browser's memory limit for WebAssembly is 4 GB, and the file and the
   parsed scene are both held in it). Use the desktop app for bigger scenes.
+- Streaming the finest levels decodes each piece of the file on the page's thread, so the view
+  pauses briefly (about 0.2 s per chunk) while new detail comes in. The desktop app decodes in
+  the background and reads the pieces straight from the file on disk.
 - No screenshot button yet.
 
 To build and serve it locally:
@@ -101,28 +124,49 @@ Build and deployment → Source: GitHub Actions**.
 
 ```
 crates/
-  gs-core     data model, PLY/.splat loaders, scene objects, depth sort (CPU, no GPU code)
+  gs-core     data model, PLY/.splat/SOG loaders, assets with LOD trees, scene objects and
+              copies, LOD selection and depth sort (CPU, no GPU code)
   gs-render   wgpu renderer + WGSL shaders, headless rendering for tests and tools
   gs-viewer   the app (eframe/egui), for the desktop and the browser
 ```
 
+A loaded file becomes an **asset**: its splats as 40-byte records (f32 position, f16 rotation,
+log-scale, opacity and colour, plus an index into a shared SH table), grouped by LOD level, and
+a tree whose every node knows its range of records at each level. SOG scenes bring their own
+tree; a PLY file is a one-node tree. The records of each leaf are shuffled once at load time, so
+any prefix of a leaf is an unbiased sample of it. Assets are uploaded once; objects and their
+copies are **instances** that point at them.
+
 Every frame:
 
-1. **Sort** (background thread; in the browser, between frames): all visible objects are sorted
-   together, back to front, with a counting sort on 16-bit keys taken from the float bits of the
-   depth. That gives fine precision up close and still covers kilometres of background. A
-   million splats takes about 15 ms on a laptop CPU, and on the desktop the UI never waits for
-   it.
-2. **Preprocess** (compute shader, one thread per splat): culling, EWA projection of each 3D
-   Gaussian to a screen ellipse, de-spike, and spherical-harmonics colour (in the object's own
-   frame, so rotated objects stay correct). Doing this once per splat instead of once per quad
-   corner is one of the main gains over the addon.
+1. **Choose and sort** (background thread; in the browser, between frames). Each instance walks
+   its asset's tree: nodes outside the view are skipped; a node's screen size picks the coarsest
+   level that still gives about `detail` splats per pixel; a far-away instance stops at the root
+   and draws a thinned prefix of each leaf, with the remaining splats drawn larger to keep the
+   coverage. `detail` is lowered until everything fits the budget. The chosen splats of all
+   instances are then sorted together, back to front, with a counting sort on 16-bit keys taken
+   from the float bits of the depth (fine precision up close, kilometres of background still
+   fit). For 500 copies of a 9.4M-splat scan this takes 5–35 ms, and on the desktop the UI never
+   waits for it.
+2. **Preprocess** (compute shader, one thread per chosen splat): EWA projection of each 3D
+   Gaussian to a screen ellipse, de-spike, and spherical-harmonics colour (in the asset's own
+   frame, so rotated copies stay correct). Each instance's transform is combined with the camera
+   in double precision, so copies 20 km from the origin stay sharp.
 3. **Draw** into an offscreen image: sorted quads with premultiplied alpha (splats), or opaque
    depth-tested quads (solid / points).
 4. **Resolve** to the window with exposure and the right colour encoding.
 
-Splats are packed into 40 bytes each, plus 92 bytes for degree-3 SH, using f16 for rotation,
-log-scale, opacity, colour and SH. Positions stay f32.
+Large scenes are split over four storage buffers, so they fit GPUs and browsers that allow only
+128 MB per buffer.
+
+**Streaming** uses the last of those buffers as a pool of 16,384-splat blocks. LOD selection
+asks for a streamed level only at leaves within an object's *finest detail* distance that want
+more detail than the loaded levels have. A worker decodes the chunk files holding those leaves
+(nearest first; on the desktop the archive is read from disk on demand) and copies just the
+wanted leaves into free blocks, with their SH palettes. The pool keeps the nearest wanted pieces
+that fit; anything farther, or no longer wanted, gives its blocks back once the list on screen
+stops drawing it, so a block is never rewritten while it is drawn. Until a piece arrives, its
+leaf draws its finest loaded level.
 
 ## Testing
 
@@ -140,21 +184,27 @@ with no GPU the tests skip; CI runs them on Mesa's software Vulkan driver (lavap
 sudo apt install mesa-vulkan-drivers   # Linux, if you have no GPU
 ```
 
-You can render a PNG without a window:
+You can render a PNG without a window, and look into a scene file or time the LOD selection:
 
 ```sh
-cargo run --release -p gs-render --example snapshot -- --input scene.ply --out shot.png
+cargo run --release -p gs-render --example snapshot -- --input scene.zip --copies 500 --crop --out shot.png
+cargo run --release -p gs-render --example snapshot -- --input scene.zip --fine-distance 20 \
+    --eye 3.5,3,4.5 --target 1,2.3,0 --lod-colors --out close.png   # streams the finest level
+cargo run --release -p gs-core --example inspect -- scene.zip
+cargo run --release -p gs-core --example lod_bench -- scene.zip --copies 500
 ```
 
 ## Roadmap
 
-1. ~~Viewer at parity with the Blender addon~~ (this milestone)
-2. GPU radix sort and compaction; time the GPU per stage
-3. Offline baker: LoD tree per object, spatial chunks, compressed streamable scene format;
-   one splat budget shared by all objects; streaming into a GPU page pool
-4. ~~Web build (WASM + WebGPU) on GitHub Pages~~ (done early); SPZ, SuperSplat compressed PLY /
-   SOG and glTF `KHR_gaussian_splatting` import
-5. Editing (crop box, lasso, export) and LAS/LAZ point clouds
+1. ~~Viewer at parity with the Blender addon~~
+2. ~~Many objects: copies (instances), LOD with one splat budget for everything, SOG and
+   Streamed SOG import, crop box~~ (this milestone)
+3. GPU radix sort and compaction (the browser sorts on its only thread); time the GPU per stage
+4. Streaming: ~~load the finest LOD levels on demand, near the camera, into a GPU block pool~~;
+   decode in a Web Worker in the browser; a LOD tree for large PLY files; an offline baker
+5. ~~Web build (WASM + WebGPU) on GitHub Pages~~; SPZ, SuperSplat compressed PLY and glTF
+   `KHR_gaussian_splatting` import
+6. Editing (lasso, export) and LAS/LAZ point clouds
 
 ## License
 

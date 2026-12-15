@@ -1,25 +1,32 @@
 //! wgpu renderer for 3D Gaussian splats and point clouds.
 //!
+//! Assets ([`gs_core::SplatAsset`]) are uploaded once; any number of
+//! instances (placed copies) refer to them. Each frame draws a *draw list*
+//! built on the CPU by `gs_core::lod`: the splats of each instance at the
+//! level of detail its screen size needs, sorted back to front.
+//!
 //! Frame pipeline (see the README for the bigger picture):
 //!
-//! 1. **Preprocess** (compute, one thread per splat): cull, project each 3D
-//!    Gaussian to a screen ellipse, evaluate spherical-harmonics colour.
+//! 1. **Preprocess** (compute, one thread per draw-list entry): cull, project
+//!    each 3D Gaussian to a screen ellipse, evaluate spherical-harmonics colour.
 //! 2. **Draw** into an offscreen image:
-//!    * `Splats` – quads in back-to-front order (the order comes from the CPU
-//!      sort in `gs_core::sort`), premultiplied alpha blending;
-//!    * `Points` / `Solid` – opaque, depth-tested, no sort needed.
+//!    * `Splats` – quads in list order (back to front), premultiplied alpha
+//!      blending;
+//!    * `Points` / `Solid` – opaque and depth-tested (order does not matter).
 //! 3. **Resolve** the offscreen image to the window (or a PNG capture) with
 //!    exposure and the right colour encoding.
 //!
 //! The renderer works without a window, which the golden-image tests and the
 //! `snapshot` example use.
 
-mod pack;
 mod renderer;
 
 pub mod headless;
 
-pub use renderer::{FrameInput, FrameStats, ObjectInput, Renderer, SceneInfo, UploadError};
+pub use renderer::{
+    FrameInput, FrameStats, InstanceInput, Renderer, SceneInfo, StreamPoolGpu, StreamPoolRequest,
+    UploadError,
+};
 
 /// How splats are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,7 +112,8 @@ pub struct RenderSettings {
     pub max_splat_size: f32,
     /// Fragments with alpha below this are discarded.
     pub opacity_cutoff: f32,
-    /// Fraction of splats drawn (1 = all).
+    /// Fraction of splats drawn (1 = all). Applied by the LOD selection
+    /// (`gs_core::lod::LodParams::density`), not by the renderer.
     pub density: f32,
     /// Point diameter in pixels (point cloud mode).
     pub point_size: f32,
@@ -117,6 +125,8 @@ pub struct RenderSettings {
     pub exposure: f32,
     /// Background colour (sRGB, 0..1).
     pub background: [f32; 3],
+    /// Tint every splat by the LOD level it is drawn at (red = finest).
+    pub lod_colors: bool,
 }
 
 impl Default for RenderSettings {
@@ -139,6 +149,7 @@ impl Default for RenderSettings {
             solid_scale: 0.4,
             exposure: 0.0,
             background: [0.06, 0.06, 0.07],
+            lod_colors: false,
         }
     }
 }

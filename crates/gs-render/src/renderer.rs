@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
-use gs_core::SplatCloud;
-use wgpu::util::DeviceExt;
+use glam::{DMat4, DVec3, Mat4, Vec3};
+use gs_core::SplatAsset;
+use gs_core::lod::DrawEntry;
+use gs_core::record::{self, SplatRecord};
+use gs_core::stream::{BLOCK, PoolLayout, PoolWrite};
 
-use crate::pack::{self, SPLAT_WORDS};
 use crate::{DisplayMode, GaussianMode, RenderSettings};
 
 /// Offscreen colour storage. Classic tones render through an sRGB *view* of
@@ -21,6 +22,16 @@ const FLAG_ALPHA_CLIP: u32 = 4;
 const FLAG_AA_COMPENSATION: u32 = 8;
 const FLAG_LINEAR_OUTPUT: u32 = 16;
 const FLAG_USE_SH: u32 = 32;
+const FLAG_LOD_COLORS: u32 = 64;
+
+/// Bytes per entry of the projected buffer (`Projected` in common.wgsl).
+const PROJECTED_BYTES: u64 = 32;
+/// Largest piece written to the GPU at once while uploading assets.
+const UPLOAD_CHUNK: usize = 32 << 20;
+/// Splat records are split over this many storage buffers (see preprocess.wgsl).
+/// With a stream pool, the last page holds the pool and the others the scene.
+const SPLAT_PAGES: usize = 4;
+const RECORD_BYTES: usize = std::mem::size_of::<SplatRecord>();
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -33,13 +44,19 @@ struct Globals {
     style: [f32; 4],
     misc: [f32; 4],
     counts: [u32; 4],
+    pages: [u32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct ObjectGpu {
-    model: [[f32; 4]; 4],
+struct InstanceGpu {
+    /// Asset-to-view transform (computed in f64 on the CPU for precision far
+    /// from the origin).
+    model_view: [[f32; 4]; 4],
+    /// Camera position in asset space (for view-dependent colour).
     camera_local: [f32; 4],
+    /// x = first record of the asset, y = first SH row, z = 1 if valid.
+    bases: [u32; 4],
 }
 
 #[repr(C)]
@@ -65,31 +82,58 @@ pub struct FrameInput {
     pub size: [u32; 2],
 }
 
-/// Per-object state for a frame, in the order the clouds were uploaded.
+/// One placed copy of an uploaded asset, for a frame. The draw list refers to
+/// instances by their position in the slice passed to [`Renderer::render`].
 #[derive(Clone, Copy, Debug)]
-pub struct ObjectInput {
+pub struct InstanceInput {
+    /// Index into the assets passed to [`Renderer::upload_assets`].
+    pub asset: u32,
+    /// Asset-to-world transform.
     pub model: Mat4,
-    pub visible: bool,
 }
 
 /// What a frame drew.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
     pub mode: DisplayMode,
-    /// Instances submitted to the draw call.
+    /// Quads submitted to the draw call (entries of the draw list).
     pub instances: u32,
 }
 
 /// Facts about the uploaded scene.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SceneInfo {
+    /// Splat records on the GPU (all assets, all resident levels).
     pub splats: u32,
-    pub objects: u32,
+    pub assets: u32,
     /// SH degree kept on the GPU (may be lower than in the files if memory is short).
     pub sh_degree: u8,
     /// Highest SH degree found in the files.
     pub sh_degree_in_files: u8,
+    /// Bytes of asset data (records, SH tables and the stream pool).
     pub gpu_bytes: u64,
+    /// Records the stream pool holds (0 = no pool).
+    pub pool_records: u32,
+}
+
+/// GPU room asked for streamed levels (see `gs_core::stream`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamPoolRequest {
+    /// Records to hold; rounded down to whole blocks and capped by the GPU.
+    pub records: u32,
+    /// SH palettes (one per resident chunk) and rows per palette.
+    pub palette_slots: u32,
+    pub rows_per_palette: u32,
+}
+
+/// Where the stream pool is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamPoolGpu {
+    pub layout: PoolLayout,
+    /// Record index (over all records) of pool block 0.
+    pub record_start: u32,
+    /// SH row (over all rows) of palette slot 0.
+    pub sh_start: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,8 +145,22 @@ pub enum UploadError {
 struct GpuScene {
     info: SceneInfo,
     sh_stride: u32,
-    objects_buf: wgpu::Buffer,
-    order_buf: wgpu::Buffer,
+    /// Record pages (unused ones hold a tiny placeholder).
+    pages: [wgpu::Buffer; SPLAT_PAGES],
+    records_per_page: u32,
+    sh_buf: wgpu::Buffer,
+    /// Per asset: first record and first SH row.
+    bases: Vec<[u32; 2]>,
+    pool: Option<StreamPoolGpu>,
+}
+
+/// Buffers sized by the draw list and the instance count (grown on demand).
+struct DrawBuffers {
+    entry_capacity: u32,
+    instance_capacity: u32,
+    entries_buf: wgpu::Buffer,
+    projected_buf: wgpu::Buffer,
+    instances_buf: wgpu::Buffer,
     preprocess_bg: wgpu::BindGroup,
     draw_bg: wgpu::BindGroup,
 }
@@ -141,8 +199,10 @@ pub struct Renderer {
     screen_params: wgpu::Buffer,
     capture_params: wgpu::Buffer,
     scene: Option<GpuScene>,
+    draw: Option<DrawBuffers>,
     targets: Option<Targets>,
-    order_len: u32,
+    draw_len: u32,
+    page_limit: Option<usize>,
 }
 
 fn storage_entry(
@@ -225,7 +285,11 @@ impl Renderer {
                 storage_entry(1, true, cs),
                 storage_entry(2, true, cs),
                 storage_entry(3, true, cs),
-                storage_entry(4, false, cs),
+                storage_entry(4, true, cs),
+                storage_entry(5, false, cs),
+                storage_entry(6, true, cs),
+                storage_entry(7, true, cs),
+                storage_entry(8, true, cs),
             ],
         });
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -233,7 +297,6 @@ impl Renderer {
             entries: &[
                 uniform_entry(0, vf),
                 storage_entry(1, true, wgpu::ShaderStages::VERTEX),
-                storage_entry(2, true, wgpu::ShaderStages::VERTEX),
             ],
         });
         let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -342,9 +405,18 @@ impl Renderer {
             screen_params: params_buf("gs resolve params (screen)"),
             capture_params: params_buf("gs resolve params (capture)"),
             scene: None,
+            draw: None,
             targets: None,
-            order_len: 0,
+            draw_len: 0,
+            page_limit: None,
         }
+    }
+
+    /// Testing aid: cap the records per storage page (as on a device with
+    /// small buffer bindings). Takes effect at the next upload.
+    #[doc(hidden)]
+    pub fn set_page_limit(&mut self, records: Option<usize>) {
+        self.page_limit = records;
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -355,48 +427,87 @@ impl Renderer {
         self.scene.as_ref().map(|s| s.info)
     }
 
-    /// Splats in the current back-to-front order (0 until the first sort is uploaded).
-    pub fn sorted_len(&self) -> u32 {
-        self.order_len
+    /// Entries in the current draw list (0 until one is uploaded).
+    pub fn draw_len(&self) -> u32 {
+        self.draw_len
     }
 
-    /// Uploads all clouds as one scene (object index = position in `clouds`).
-    /// Replaces any previous scene and forgets the sort order.
-    pub fn upload_scene(&mut self, clouds: &[&SplatCloud]) -> Result<SceneInfo, UploadError> {
+    fn max_binding(&self) -> u64 {
+        let limits = self.device.limits();
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+    }
+
+    /// The longest draw list this GPU can take (limited by the projected buffer).
+    pub fn max_draw_entries(&self) -> u32 {
+        (self.max_binding() / PROJECTED_BYTES).min(u32::MAX as u64) as u32
+    }
+
+    /// Uploads the assets that instances will refer to (by position in
+    /// `assets`). Replaces the previous scene and forgets the draw list.
+    pub fn upload_assets(&mut self, assets: &[&SplatAsset]) -> Result<SceneInfo, UploadError> {
+        self.upload_scene(assets, None)
+    }
+
+    /// Like [`upload_assets`](Self::upload_assets), also making room for
+    /// streamed levels (see [`stream_pool`](Self::stream_pool)). The pool is
+    /// left out if the scene needs all four record pages or the GPU has no
+    /// room for one block.
+    pub fn upload_scene(
+        &mut self,
+        assets: &[&SplatAsset],
+        pool: Option<StreamPoolRequest>,
+    ) -> Result<SceneInfo, UploadError> {
         self.scene = None;
-        self.order_len = 0;
-        let n: usize = clouds.iter().map(|c| c.len()).sum();
+        self.draw = None;
+        self.draw_len = 0;
+        let n: usize = assets.iter().map(|a| a.len()).sum();
         if n == 0 {
             return Ok(SceneInfo::default());
         }
-        if clouds.len() > u16::MAX as usize {
+        let max_binding = self.max_binding();
+        // Record indices stay below 2^31 even in the last page.
+        let records_per_page = (max_binding / RECORD_BYTES as u64)
+            .min((u32::MAX / 8) as u64)
+            .min(self.page_limit.unwrap_or(usize::MAX) as u64)
+            .max(1) as usize;
+        if n > records_per_page * SPLAT_PAGES {
             return Err(UploadError::TooLarge(format!(
-                "{} objects (max 65535)",
-                clouds.len()
+                "{n} splats need {} MB, this GPU can hold {} MB of splats; load less detail",
+                (n * RECORD_BYTES) >> 20,
+                (records_per_page * SPLAT_PAGES * RECORD_BYTES) >> 20
             )));
         }
-        if n > u32::MAX as usize / 64 {
-            return Err(UploadError::TooLarge(format!("{n} splats")));
-        }
+        let pool_blocks = match pool {
+            Some(p) if n <= records_per_page * (SPLAT_PAGES - 1) => {
+                (p.records.min(records_per_page as u32) / BLOCK) as usize
+            }
+            Some(_) => {
+                log::warn!("no room for streamed levels: the loaded levels need all record pages");
+                0
+            }
+            None => 0,
+        };
+        let pool = pool.filter(|_| pool_blocks > 0);
 
-        let limits = self.device.limits();
-        let max_binding = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
-        let splat_bytes = (n * SPLAT_WORDS * 4) as u64;
-        let projected_bytes = (n * 32) as u64;
-        if splat_bytes.max(projected_bytes) > max_binding {
-            return Err(UploadError::TooLarge(format!(
-                "{n} splats need a {} MB buffer, the GPU allows {} MB",
-                splat_bytes.max(projected_bytes) >> 20,
-                max_binding >> 20
-            )));
-        }
-
-        // Memory-aware SH ladder: drop SH degree until the SH buffer fits.
-        let sh_degree_in_files = clouds.iter().map(|c| c.sh_degree).max().unwrap_or(0);
+        // SH table: every asset's rows at one common degree, then the pool's
+        // palettes. Lower the degree until the table fits the GPU (PLY files
+        // have one row per splat).
+        let sh_degree_in_files = assets.iter().map(|a| a.sh_degree).max().unwrap_or(0);
+        let rows_of = |a: &SplatAsset| {
+            a.sh_rows
+                .len()
+                .checked_div(record::sh_words(a.sh_degree))
+                .unwrap_or(0)
+        };
+        let asset_rows: usize = assets.iter().map(|a| rows_of(a)).sum();
+        let pool_rows = pool.map_or(0, |p| {
+            p.palette_slots as usize * p.rows_per_palette as usize
+        });
+        let total_rows = asset_rows + pool_rows;
         let mut sh_degree = sh_degree_in_files;
-        while sh_degree > 0 && (n * pack::sh_words(sh_degree) * 4) as u64 > max_binding {
+        while sh_degree > 0 && (total_rows * record::sh_words(sh_degree) * 4) as u64 > max_binding {
             sh_degree -= 1;
         }
         if sh_degree < sh_degree_in_files {
@@ -404,131 +515,264 @@ impl Renderer {
                 "SH degree reduced from {sh_degree_in_files} to {sh_degree} to fit GPU buffer limits"
             );
         }
+        let stride = record::sh_words(sh_degree);
 
-        let packed = pack::pack(clouds, sh_degree);
         let device = &self.device;
-        let storage = wgpu::BufferUsages::STORAGE;
-        let splats_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("gs splats"),
-            contents: bytemuck::cast_slice(&packed.splats),
-            usage: storage,
+        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let pages: [wgpu::Buffer; SPLAT_PAGES] = std::array::from_fn(|k| {
+            let records = if pool.is_some() && k == SPLAT_PAGES - 1 {
+                pool_blocks * BLOCK as usize
+            } else {
+                n.saturating_sub(k * records_per_page).min(records_per_page)
+            };
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gs splats"),
+                size: ((records * RECORD_BYTES) as u64).max(16),
+                usage: storage,
+                mapped_at_creation: false,
+            })
         });
-        let sh_contents: &[u32] = if packed.sh.is_empty() {
-            &[0; 4]
-        } else {
-            &packed.sh
-        };
-        let sh_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let sh_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gs sh"),
-            contents: bytemuck::cast_slice(sh_contents),
-            usage: storage,
-        });
-        let objects_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gs objects"),
-            size: (clouds.len().max(1) * std::mem::size_of::<ObjectGpu>()) as u64,
-            usage: storage | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let projected_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gs projected"),
-            size: projected_bytes,
+            size: ((total_rows * stride * 4) as u64).max(16),
             usage: storage,
             mapped_at_creation: false,
         });
-        let order_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gs order"),
-            size: (n * 4) as u64,
-            usage: storage | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let mut bases = Vec::with_capacity(assets.len());
+        let (mut splat_at, mut row_at) = (0usize, 0usize);
+        for a in assets {
+            bases.push([splat_at as u32, row_at as u32]);
+            // Records in pieces, split where a page ends.
+            let piece_records = UPLOAD_CHUNK / RECORD_BYTES;
+            let mut done = 0;
+            while done < a.len() {
+                let global = splat_at + done;
+                let (page, at) = (global / records_per_page, global % records_per_page);
+                let count = (a.len() - done)
+                    .min(records_per_page - at)
+                    .min(piece_records);
+                self.queue.write_buffer(
+                    &pages[page],
+                    (at * RECORD_BYTES) as u64,
+                    bytemuck::cast_slice(&a.records[done..done + count]),
+                );
+                done += count;
+            }
+            if stride > 0 && rows_of(a) > 0 {
+                let rows = record::convert_sh_rows(&a.sh_rows, a.sh_degree, sh_degree);
+                let bytes: &[u8] = bytemuck::cast_slice(&rows);
+                for (k, piece) in bytes.chunks(UPLOAD_CHUNK).enumerate() {
+                    let offset = (row_at * stride * 4 + k * UPLOAD_CHUNK) as u64;
+                    self.queue.write_buffer(&sh_buf, offset, piece);
+                }
+            }
+            splat_at += a.len();
+            row_at += rows_of(a);
+        }
 
-        let preprocess_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gs preprocess bind group"),
-            layout: &self.preprocess_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.globals_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: splats_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: sh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: objects_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: projected_buf.as_entire_binding(),
-                },
-            ],
+        let pool = pool.map(|p| StreamPoolGpu {
+            layout: PoolLayout {
+                blocks: pool_blocks as u32,
+                palette_slots: if stride > 0 { p.palette_slots } else { 0 },
+                rows_per_palette: p.rows_per_palette,
+            },
+            record_start: ((SPLAT_PAGES - 1) * records_per_page) as u32,
+            sh_start: asset_rows as u32,
         });
-        let draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gs draw bind group"),
-            layout: &self.draw_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.globals_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: projected_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: order_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         let info = SceneInfo {
             splats: n as u32,
-            objects: clouds.len() as u32,
+            assets: assets.len() as u32,
             sh_degree,
             sh_degree_in_files,
-            gpu_bytes: splats_buf.size()
-                + sh_buf.size()
-                + objects_buf.size()
-                + projected_buf.size()
-                + order_buf.size(),
+            gpu_bytes: pages.iter().map(|p| p.size()).sum::<u64>() + sh_buf.size(),
+            pool_records: (pool_blocks * BLOCK as usize) as u32,
         };
         self.scene = Some(GpuScene {
             info,
-            sh_stride: pack::sh_words(sh_degree) as u32,
-            objects_buf,
-            order_buf,
-            preprocess_bg,
-            draw_bg,
+            sh_stride: stride as u32,
+            pages,
+            records_per_page: records_per_page as u32,
+            sh_buf,
+            bases,
+            pool,
         });
         Ok(info)
+    }
+
+    /// The stream pool made by [`upload_scene`](Self::upload_scene), if any.
+    pub fn stream_pool(&self) -> Option<StreamPoolGpu> {
+        self.scene.as_ref().and_then(|s| s.pool)
+    }
+
+    /// First record and first SH row of an uploaded asset.
+    pub fn asset_bases(&self, asset: usize) -> Option<[u32; 2]> {
+        self.scene
+            .as_ref()
+            .and_then(|s| s.bases.get(asset).copied())
+    }
+
+    /// Writes streamed blocks and palettes into the pool.
+    pub fn write_stream(&mut self, writes: &[PoolWrite]) {
+        let Some(scene) = &self.scene else {
+            return;
+        };
+        let Some(pool) = scene.pool else {
+            return;
+        };
+        let page = &scene.pages[SPLAT_PAGES - 1];
+        let stride = scene.sh_stride as usize;
+        for w in writes {
+            match w {
+                PoolWrite::Block { block, records } => {
+                    if *block >= pool.layout.blocks || records.len() > BLOCK as usize {
+                        continue;
+                    }
+                    let offset = *block as u64 * BLOCK as u64 * RECORD_BYTES as u64;
+                    self.queue
+                        .write_buffer(page, offset, bytemuck::cast_slice(records));
+                }
+                PoolWrite::Palette { slot, rows, degree } => {
+                    if stride == 0 || *slot >= pool.layout.palette_slots {
+                        continue;
+                    }
+                    let rows = record::convert_sh_rows(rows, *degree, scene.info.sh_degree);
+                    let max = pool.layout.rows_per_palette as usize * stride;
+                    let rows = &rows[..rows.len().min(max)];
+                    let row = pool.sh_start as usize
+                        + *slot as usize * pool.layout.rows_per_palette as usize;
+                    self.queue.write_buffer(
+                        &scene.sh_buf,
+                        (row * stride * 4) as u64,
+                        bytemuck::cast_slice(rows),
+                    );
+                }
+            }
+        }
     }
 
     /// Removes the scene from the GPU.
     pub fn clear_scene(&mut self) {
         self.scene = None;
-        self.order_len = 0;
+        self.draw = None;
+        self.draw_len = 0;
     }
 
-    /// Sets the back-to-front draw order (global splat indices, farthest first).
-    pub fn upload_order(&mut self, order: &[u32]) {
+    /// Makes sure the draw buffers hold `entries` entries and `instances`
+    /// instances. Buffers that are too small are replaced (the draw list only
+    /// when the entry buffers are), and the bind groups are rebuilt.
+    fn ensure_draw_buffers(&mut self, entries: u32, instances: u32) {
         let Some(scene) = &self.scene else {
             return;
         };
-        if order.len() > scene.info.splats as usize {
-            log::warn!("ignoring a sort result that does not match the scene");
+        let max_entries = self.max_draw_entries().max(1);
+        let (old_entries, old_instances) = self
+            .draw
+            .as_ref()
+            .map_or((0, 0), |d| (d.entry_capacity, d.instance_capacity));
+        let entries = entries.min(max_entries);
+        if self.draw.is_some() && old_entries >= entries && old_instances >= instances {
             return;
         }
-        if !order.is_empty() {
-            self.queue
-                .write_buffer(&scene.order_buf, 0, bytemuck::cast_slice(order));
+        // Grow with headroom so a slowly rising list does not reallocate every frame.
+        let grow = |need: u32, old: u32, min: u32| {
+            if need <= old && old > 0 {
+                old
+            } else {
+                need.max(old + old / 2).max(min)
+            }
+        };
+        let entry_capacity = grow(entries, old_entries, 1 << 16).min(max_entries);
+        let instance_capacity = grow(instances, old_instances, 64);
+        let device = &self.device;
+        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let old = self.draw.take();
+        let (entries_buf, projected_buf, kept_list) = match old {
+            Some(d) if d.entry_capacity == entry_capacity => (d.entries_buf, d.projected_buf, true),
+            _ => (
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gs draw list"),
+                    size: entry_capacity as u64 * 8,
+                    usage: storage,
+                    mapped_at_creation: false,
+                }),
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gs projected"),
+                    size: entry_capacity as u64 * PROJECTED_BYTES,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }),
+                false,
+            ),
+        };
+        let instances_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gs instances"),
+            size: (instance_capacity as usize * std::mem::size_of::<InstanceGpu>()) as u64,
+            usage: storage,
+            mapped_at_creation: false,
+        });
+        fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            }
         }
-        self.order_len = order.len() as u32;
+        let preprocess_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gs preprocess bind group"),
+            layout: &self.preprocess_layout,
+            entries: &[
+                entry(0, &self.globals_buf),
+                entry(1, &scene.pages[0]),
+                entry(2, &scene.sh_buf),
+                entry(3, &instances_buf),
+                entry(4, &entries_buf),
+                entry(5, &projected_buf),
+                entry(6, &scene.pages[1]),
+                entry(7, &scene.pages[2]),
+                entry(8, &scene.pages[3]),
+            ],
+        });
+        let draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gs draw bind group"),
+            layout: &self.draw_layout,
+            entries: &[entry(0, &self.globals_buf), entry(1, &projected_buf)],
+        });
+        if !kept_list {
+            // The old list went with the old buffers.
+            self.draw_len = 0;
+        }
+        self.draw = Some(DrawBuffers {
+            entry_capacity,
+            instance_capacity,
+            entries_buf,
+            projected_buf,
+            instances_buf,
+            preprocess_bg,
+            draw_bg,
+        });
+    }
+
+    /// Sets the draw list (see `gs_core::lod`): far-to-near for splats.
+    pub fn upload_draw_list(&mut self, entries: &[DrawEntry]) {
+        if self.scene.is_none() {
+            return;
+        }
+        let instances = self.draw.as_ref().map_or(1, |d| d.instance_capacity);
+        self.ensure_draw_buffers(entries.len().min(u32::MAX as usize) as u32, instances);
+        let Some(d) = &self.draw else {
+            return;
+        };
+        let n = entries.len().min(d.entry_capacity as usize);
+        if n < entries.len() {
+            log::warn!(
+                "draw list cut from {} to {n} entries (GPU buffer limit)",
+                entries.len()
+            );
+        }
+        if n > 0 {
+            self.queue
+                .write_buffer(&d.entries_buf, 0, bytemuck::cast_slice(&entries[..n]));
+        }
+        self.draw_len = n as u32;
     }
 
     fn ensure_targets(&mut self, size: [u32; 2]) {
@@ -601,9 +845,13 @@ impl Renderer {
         &mut self,
         frame: &FrameInput,
         settings: &RenderSettings,
-        objects: &[ObjectInput],
+        instances: &[InstanceInput],
     ) -> FrameStats {
         self.ensure_targets(frame.size);
+        if self.scene.is_some() {
+            let entries = self.draw.as_ref().map_or(0, |d| d.entry_capacity);
+            self.ensure_draw_buffers(entries, instances.len().max(1) as u32);
+        }
         let targets = self.targets.as_ref().expect("targets were just created");
         let [w, h] = targets.size;
         let linear = !settings.web_exact_tones;
@@ -644,8 +892,8 @@ impl Renderer {
             instances: 0,
         };
 
-        if let Some(scene) = &self.scene {
-            let n = scene.info.splats;
+        if let (Some(scene), Some(draw)) = (&self.scene, &self.draw) {
+            let n = self.draw_len;
             let p00 = frame.proj.x_axis.x;
             let p11 = frame.proj.y_axis.y;
             let mut flags = 0u32;
@@ -670,6 +918,9 @@ impl Renderer {
             if sh_degree > 0 {
                 flags |= FLAG_USE_SH;
             }
+            if settings.lod_colors {
+                flags |= FLAG_LOD_COLORS;
+            }
             let globals = Globals {
                 view: frame.view.to_cols_array_2d(),
                 proj: frame.proj.to_cols_array_2d(),
@@ -688,52 +939,54 @@ impl Renderer {
                 ],
                 style: [
                     settings.opacity_cutoff,
-                    settings.density,
+                    1.0,
                     settings.point_size,
                     settings.point_min_opacity,
                 ],
                 misc: [settings.solid_scale, frame.near, 0.0, 0.0],
                 counts: [n, sh_degree as u32, scene.sh_stride, flags],
+                pages: [scene.records_per_page, SPLAT_PAGES as u32, 0, 0],
             };
             self.queue
                 .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
-            let mut gpu_objects: Vec<ObjectGpu> = (0..scene.info.objects as usize)
-                .map(|k| {
-                    let o = objects.get(k).copied().unwrap_or(ObjectInput {
-                        model: Mat4::IDENTITY,
-                        visible: false,
-                    });
-                    let local = o.model.inverse().transform_point3(frame.camera_position);
-                    ObjectGpu {
-                        model: o.model.to_cols_array_2d(),
-                        camera_local: [
-                            local.x,
-                            local.y,
-                            local.z,
-                            if o.visible { 1.0 } else { 0.0 },
-                        ],
+            // Per-instance data, in f64 so copies far from the origin stay sharp.
+            let view = frame.view.as_dmat4();
+            let camera = frame.camera_position.as_dvec3();
+            let mut gpu_instances: Vec<InstanceGpu> = instances
+                .iter()
+                .map(|inst| {
+                    let model: DMat4 = inst.model.as_dmat4();
+                    let base = scene.bases.get(inst.asset as usize).copied();
+                    let local: DVec3 = model.inverse().transform_point3(camera);
+                    InstanceGpu {
+                        model_view: (view * model).as_mat4().to_cols_array_2d(),
+                        camera_local: [local.x as f32, local.y as f32, local.z as f32, 0.0],
+                        bases: match base {
+                            Some([splats, rows]) => [splats, rows, 1, 0],
+                            None => [0, 0, 0, 0],
+                        },
                     }
                 })
                 .collect();
-            if gpu_objects.is_empty() {
-                gpu_objects.push(ObjectGpu::zeroed());
+            if gpu_instances.is_empty() {
+                gpu_instances.push(InstanceGpu::zeroed());
             }
             self.queue
-                .write_buffer(&scene.objects_buf, 0, bytemuck::cast_slice(&gpu_objects));
+                .write_buffer(&draw.instances_buf, 0, bytemuck::cast_slice(&gpu_instances));
 
-            // Preprocess. 2D dispatch so scenes above 16.7M splats still fit
+            // Preprocess. 2D dispatch so lists above 16.7M entries still fit
             // the 65,535 workgroups-per-dimension limit.
-            let groups = n.div_ceil(WORKGROUP);
+            let groups = n.div_ceil(WORKGROUP).max(1);
             let gx = groups.min(65_535);
             let gy = groups.div_ceil(gx);
-            {
+            if n > 0 {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gs preprocess"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.preprocess_pipeline);
-                pass.set_bind_group(0, &scene.preprocess_bg, &[]);
+                pass.set_bind_group(0, &draw.preprocess_bg, &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
             }
 
@@ -763,17 +1016,17 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_bind_group(0, &scene.draw_bg, &[]);
-            let (pipeline, instances) = match settings.mode {
-                DisplayMode::Splats => (&pipelines.splat, self.order_len),
-                DisplayMode::Points => (&pipelines.points, n),
-                DisplayMode::Solid => (&pipelines.solid, n),
+            pass.set_bind_group(0, &draw.draw_bg, &[]);
+            let pipeline = match settings.mode {
+                DisplayMode::Splats => &pipelines.splat,
+                DisplayMode::Points => &pipelines.points,
+                DisplayMode::Solid => &pipelines.solid,
             };
-            if instances > 0 {
+            if n > 0 {
                 pass.set_pipeline(pipeline);
-                pass.draw(0..4, 0..instances);
+                pass.draw(0..4, 0..n);
             }
-            stats.instances = instances;
+            stats.instances = n;
         } else {
             // No scene: just clear.
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

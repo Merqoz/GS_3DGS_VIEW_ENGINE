@@ -1,8 +1,11 @@
 //! GS 3DGS View Engine – viewer for the desktop and the browser.
 //!
-//! * Desktop: `gs-viewer [--demo] [--terrain N] [FILE.ply | FILE.splat]...`
+//! * Desktop: `gs-viewer [--copies N] [--view V] [--demo] [--terrain N] [FILE]...` where
+//!   FILE is a `.ply`, `.splat`, `.sog`, a zipped SOG scene or a `lod-meta.json`.
 //! * Browser: `trunk build --release` in this folder (see `index.html`). In the
-//!   page URL, `?demo` or `?terrain=N` loads a scene at start-up.
+//!   page URL, `?demo` or `?terrain=N` loads a scene at start-up and
+//!   `?copies=N` gives it N copies; `?view=X,Y,Z,DIST,YAW,PITCH` sets the
+//!   camera (as shown under "Camera" in the side panel).
 
 mod app;
 mod camera;
@@ -17,6 +20,22 @@ pub enum StartItem {
     File(std::path::PathBuf),
     Demo,
     Terrain(usize),
+    /// Copies for objects loaded after this item.
+    Copies(u32),
+    /// Camera once the first object is in: orbit centre x, y, z, distance,
+    /// yaw and pitch in degrees (see "Camera" in the side panel).
+    View([f32; 6]),
+}
+
+/// Parses a view: six comma-separated numbers.
+fn parse_view(v: &str) -> Option<[f32; 6]> {
+    let n: Vec<f32> = v
+        .split(',')
+        .map(|x| x.trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let view: [f32; 6] = n.try_into().ok()?;
+    view.iter().all(|x| x.is_finite()).then_some(view)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
