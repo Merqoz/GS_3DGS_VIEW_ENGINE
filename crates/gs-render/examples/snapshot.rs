@@ -10,6 +10,7 @@
 //!   --budget N                    most splats drawn, all copies together
 //!                                 (default: 4000000)
 //!   --max-load N                  SOG scenes: load detail up to N splats
+//!   --no-sh                       base colours only (no view-dependent colour)
 //!   --fine-distance M             SOG scenes: stream the levels left out by
 //!                                 --max-load for parts within M units of the
 //!                                 camera (default: 0 = off)
@@ -27,6 +28,13 @@
 //!   --zoom F                      distance multiplier (default: 1)
 //!   --eye X,Y,Z --target X,Y,Z    camera position and aim (world units;
 //!                                 replace the orbit)
+//!   --ground HALF                 add a generated ground plane from -HALF to
+//!                                 HALF (x and z) at height 0
+//!   --scatter N                   place N copies of the input over the ground
+//!                                 (needs --ground), randomly turned and sized
+//!   --scatter-half H              ... from -H to H instead (default: the ground)
+//!   --woodland                    ... as woods with clearings (forest::woodland)
+//!   --background R,G,B            background colour, 0..1 (default: near black)
 //!   --up neg-y|pos-z|pos-y        input up axis (default: neg-y for files)
 //! ```
 
@@ -35,6 +43,7 @@ use std::time::Instant;
 
 use anyhow::{Context, bail};
 use glam::Vec3;
+use gs_core::forest;
 use gs_core::lod::{DrawList, Instance, LodBuilder, LodParams};
 use gs_core::stream::StreamPool;
 use gs_core::{SceneObject, SogOptions, SplatAsset, UpAxis};
@@ -73,6 +82,10 @@ fn main() -> anyhow::Result<()> {
     let mut pool_records = 2_000_000u32;
     let mut near_priority = LodParams::default().near_priority;
     let mut eye: Option<Vec3> = None;
+    let mut ground_half = 0f32;
+    let mut scatter = 0usize;
+    let mut scatter_half = 0f32;
+    let mut woodland = false;
     let mut aim: Option<Vec3> = None;
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
@@ -83,11 +96,16 @@ fn main() -> anyhow::Result<()> {
             "--budget" => budget = val()?.parse()?,
             "--max-load" => sog.max_splats = val()?.parse()?,
             "--lod-colors" => settings.lod_colors = true,
+            "--no-sh" => settings.use_sh = false,
             "--crop" => crop = true,
             "--fine-distance" => fine_distance = val()?.parse()?,
             "--pool" => pool_records = val()?.parse()?,
             "--near-priority" => near_priority = val()?.parse()?,
             "--eye" => eye = Some(parse_vec3(&val()?)?),
+            "--ground" => ground_half = val()?.parse()?,
+            "--scatter" => scatter = val()?.parse()?,
+            "--scatter-half" => scatter_half = val()?.parse()?,
+            "--woodland" => woodland = true,
             "--target" => aim = Some(parse_vec3(&val()?)?),
             "--out" => out = val()?,
             "--mode" => {
@@ -107,6 +125,10 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             "--web-exact" => settings.web_exact_tones = true,
+            "--background" => {
+                let v = parse_vec3(&val()?)?;
+                settings.background = [v.x, v.y, v.z];
+            }
             "--size" => {
                 let v = val()?;
                 let (w, h) = v.split_once('x').context("size must be WxH")?;
@@ -153,7 +175,45 @@ fn main() -> anyhow::Result<()> {
     if crop {
         object.crop = Some(object.main_area_crop());
     }
-    let bounds = object.world_bounds();
+    object = object.with_ground_anchor();
+    // A ground plane, and copies scattered over it.
+    let ground = (ground_half > 0.0).then(|| {
+        let t = Instant::now();
+        let splats = ((ground_half * 2.0).powi(2) / 2.0).clamp(10_000.0, 4_000_000.0) as usize;
+        let cloud = gs_core::synthetic::ground_plane(ground_half, splats);
+        let mut g = SceneObject::new(
+            1,
+            "ground",
+            Arc::new(SplatAsset::from_cloud("ground", &cloud)),
+        );
+        g.transform.up_axis = UpAxis::PosY;
+        eprintln!(
+            "ground plane: {} splats in {} leaves, made in {:.2?}",
+            g.asset.len(),
+            g.asset.leaves.len(),
+            t.elapsed()
+        );
+        g
+    });
+    if scatter > 0 && ground_half > 0.0 {
+        let t = Instant::now();
+        let brush = object.brush;
+        let edge = glam::Vec2::splat(if scatter_half > 0.0 {
+            scatter_half
+        } else {
+            ground_half * 0.99
+        });
+        object.placements = if woodland {
+            forest::scatter_where(-edge, edge, 0.0, scatter, &brush, 1, forest::woodland(7))
+        } else {
+            forest::scatter(-edge, edge, 0.0, scatter, &brush, 1)
+        };
+        eprintln!("scattered {scatter} copies in {:.2?}", t.elapsed());
+    }
+    let mut bounds = object.world_bounds();
+    if let Some(g) = &ground {
+        bounds = bounds.union(&g.world_bounds());
+    }
 
     let gpu = gs_render::headless::create_device().context("no GPU adapter available")?;
     eprintln!(
@@ -167,7 +227,12 @@ fn main() -> anyhow::Result<()> {
         palette_slots: 32,
         rows_per_palette: s.max_palette_rows.max(1),
     });
-    let info = renderer.upload_scene(&[&object.asset], request)?;
+    let mut assets = vec![object.asset.clone()];
+    if let Some(g) = &ground {
+        assets.push(g.asset.clone());
+    }
+    let refs: Vec<&SplatAsset> = assets.iter().map(|a| a.as_ref()).collect();
+    let info = renderer.upload_scene(&refs, request)?;
     eprintln!("uploaded: {info:?}");
     if let Some(s) = &stream {
         eprintln!(
@@ -185,7 +250,7 @@ fn main() -> anyhow::Result<()> {
     let target = aim.unwrap_or(bounds.center());
     let frame = FrameInput::look_at(eye.unwrap_or(target + dir * dist), target, fov, size);
 
-    let instances: Vec<Instance> = object
+    let mut instances: Vec<Instance> = object
         .instance_matrices()
         .map(|model| Instance {
             crop: object.crop,
@@ -193,6 +258,9 @@ fn main() -> anyhow::Result<()> {
             ..Instance::new(0, model)
         })
         .collect();
+    if let Some(g) = &ground {
+        instances.extend(g.instance_matrices().map(|model| Instance::new(1, model)));
+    }
     let params = LodParams {
         budget,
         sort: settings.mode.needs_sort(),
@@ -200,17 +268,21 @@ fn main() -> anyhow::Result<()> {
         near_priority,
         ..Default::default()
     };
-    let assets = [object.asset.clone()];
     let gpu_pool = renderer.stream_pool();
     let mut pool = gpu_pool.map(|g| StreamPool::new(g.layout));
-    let [splat_base, sh_base] = renderer.asset_bases(0).unwrap_or_default();
+    let [_, sh_base] = renderer.asset_bases(0).unwrap_or_default();
     let mut builder = LodBuilder::default();
     let mut list = DrawList::default();
     // With streaming: build, load what the list wants, build again (twice
     // at most, as the budget may move detail once runs are resident).
     for round in 0..3 {
         let streams = match (&pool, gpu_pool) {
-            (Some(p), Some(g)) => p.views(&assets, &[g.record_start - splat_base]),
+            (Some(p), Some(g)) => {
+                let bases: Vec<u32> = (0..assets.len())
+                    .map(|i| g.record_start - renderer.asset_bases(i).unwrap_or_default()[0])
+                    .collect();
+                p.views(&assets, &bases)
+            }
             _ => Vec::new(),
         };
         let t = Instant::now();
@@ -240,7 +312,8 @@ fn main() -> anyhow::Result<()> {
             "  streamed: {} splats drawn; {} runs wanted, {} missing",
             s.streamed, s.stream_wanted, s.stream_missing
         );
-        let requests = pool.plan(&list.wanted, std::slice::from_ref(&object.asset.stream));
+        let infos: Vec<_> = assets.iter().map(|a| a.stream.clone()).collect();
+        let requests = pool.plan(&list.wanted, &infos);
         if requests.is_empty() || round == 2 {
             break;
         }

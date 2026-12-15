@@ -16,8 +16,17 @@ Rust workspace: `gs-core` (CPU data/formats/sort), `gs-render` (wgpu + WGSL), `g
 - WGSL uniforms use only `vec4`/`mat4` members (vec3 alignment differs between drivers).
 - The splat record layout (10 u32 words) lives in both `gs-core/src/record.rs` and
   `shaders/preprocess.wgsl`; change them together and run the golden tests. So do the draw-entry
-  tag bits (`gs_core::lod::tag`: instance, size boost, level) and the four record pages
-  (`SPLAT_PAGES` in `renderer.rs`, `splats0..3` in the shader).
+  tag bits (`gs_core::lod::tag`: instance 20 bits, size boost 8, level 4) and the four record
+  pages (`SPLAT_PAGES` in `renderer.rs`, `splats0..3` in the shader).
+- Instances stay on the GPU, relative to an anchor (`Renderer::set_instances`; the shader gets
+  `view_anchor`/`camera_anchor`). The viewer uploads them only together with the draw list built
+  from them (`poll_sort`), so the list on screen always matches; never upload them on their own.
+- Placed copies (`gs_core::forest`, `SceneObject::placements`) replace an object's grid of
+  copies; bump `placements_rev` whenever they change (the viewer rebuilds its instance list from
+  a cheap per-object signature, not every frame).
+- Demo assets live in `assets/demo` with their credits (CC BY: keep the attribution in
+  `CREDITS.md` and the README); trunk copies them to `demo/` on the site, and CI puts them next
+  to the desktop builds.
 - LOD selection, thinning and sorting happen on the CPU (`gs_core::lod`); the GPU only draws the
   list it is given. Keep per-frame CPU work proportional to the splats drawn, not stored.
 - Streamed levels (`gs_core::stream`) live in pool blocks in the last record page. A pool block

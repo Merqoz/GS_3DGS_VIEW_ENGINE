@@ -33,12 +33,13 @@ use crate::record::SplatRecord;
 use crate::stream::{BLOCK, StreamView, Wanted};
 
 /// One splat to draw: `[record index in its asset, tag]`, where the tag packs
-/// the instance (bits 0–15), a size boost code (16–23, see [`boost_of`]) and
-/// the LOD level as numbered in the file (24–31, finest = 0).
+/// the instance (bits 0–19), a size boost code (20–27, see [`boost_of`]) and
+/// the LOD level as numbered in the file (28–31, finest = 0, at most 15).
+/// The same layout is unpacked in `preprocess.wgsl`.
 pub type DrawEntry = [u32; 2];
 
-/// Instances addressable by a [`DrawEntry`].
-pub const MAX_INSTANCES: usize = 1 << 16;
+/// Instances addressable by a [`DrawEntry`] (20 bits).
+pub const MAX_INSTANCES: usize = 1 << 20;
 
 /// Size multiplier for a boost code: `2^(code / 32)`.
 pub fn boost_of(code: u32) -> f32 {
@@ -56,9 +57,24 @@ fn boost_code(keep: f32) -> u32 {
     }
 }
 
-/// Pack a draw entry's tag.
-pub fn tag(instance: u32, boost_code: u32, level_slot: u32) -> u32 {
-    (instance & 0xffff) | ((boost_code & 0xff) << 16) | ((level_slot & 0xff) << 24)
+/// Pack a draw entry's tag (levels above 15 count as 15).
+pub fn tag(instance: u32, boost_code: u32, level: u32) -> u32 {
+    (instance & 0xf_ffff) | ((boost_code & 0xff) << 20) | (level.min(15) << 28)
+}
+
+/// The instance of a tag.
+pub fn tag_instance(tag: u32) -> u32 {
+    tag & 0xf_ffff
+}
+
+/// The size boost code of a tag.
+pub fn tag_boost(tag: u32) -> u32 {
+    (tag >> 20) & 0xff
+}
+
+/// The LOD level of a tag.
+pub fn tag_level(tag: u32) -> u32 {
+    tag >> 28
 }
 
 /// One placed copy of an asset.
@@ -172,6 +188,10 @@ pub struct DrawList {
 
 /// Skip nodes smaller than this on screen (in square pixels).
 const MIN_AREA_PX: f32 = 0.02;
+
+/// Nodes wider than this on screen (radius in pixels) are always split, so
+/// each part of something large and near gets detail for its own distance.
+const SPLIT_RADIUS_PX: f32 = 160.0;
 
 /// One instance, prepared for the tree walk (everything in asset space).
 struct Prepared {
@@ -336,7 +356,7 @@ impl LodBuilder {
                 let target = detail * area_px * near;
                 let coarse_n = asset.range(ni as usize, coarsest)[1] as f32;
                 if let Some([a, b]) = node.children
-                    && coarse_n < target
+                    && (coarse_n < target || node.radius * focal > SPLIT_RADIUS_PX * d)
                 {
                     self.stack.push(b);
                     self.stack.push(a);
@@ -554,11 +574,33 @@ impl LodBuilder {
                     first,
                 );
             } else {
+                // Thinned: the node's share `keep`, spread over its leaves (a
+                // prefix of each shuffled leaf run is an unbiased sample).
                 let [start, end] = asset.leaf_span[pick.node as usize];
-                for &leaf in &asset.leaves[start as usize..end as usize] {
-                    let [first, count] = asset.range(leaf as usize, pick.slot as usize);
-                    let k = prefix(count);
-                    emit(&asset.records[first as usize..(first + k) as usize], first);
+                let leaves = &asset.leaves[start as usize..end as usize];
+                let slot = pick.slot as usize;
+                let total = asset.range(pick.node as usize, slot)[1] as f32 * pick.keep;
+                if total < leaves.len() as f32 {
+                    // Fewer splats than leaves (far away): the first splat of
+                    // evenly spread leaves.
+                    let k = total.round() as usize;
+                    for j in 0..k {
+                        let leaf = leaves[j * leaves.len() / k];
+                        let [first, count] = asset.range(leaf as usize, slot);
+                        if count > 0 {
+                            emit(&asset.records[first as usize..first as usize + 1], first);
+                        }
+                    }
+                } else {
+                    // Carry the fractions from leaf to leaf so they add up.
+                    let mut carry = 0.0f32;
+                    for &leaf in leaves {
+                        let [first, count] = asset.range(leaf as usize, slot);
+                        let exact = count as f32 * pick.keep + carry;
+                        let k = (exact.floor().max(0.0) as u32).min(count);
+                        carry = exact - k as f32;
+                        emit(&asset.records[first as usize..(first + k) as usize], first);
+                    }
                 }
             }
             let added = (target.len() - before) as u32;
@@ -708,7 +750,7 @@ mod tests {
         assert_eq!(list.entries.len(), 100);
         assert_eq!(list.stats.instances_in_view, 2);
         let depth = |e: &DrawEntry| {
-            let inst = &instances[(e[1] & 0xffff) as usize];
+            let inst = &instances[tag_instance(e[1]) as usize];
             let p = Vec3::from_array(assets[0].records[e[0] as usize].pos);
             10.0 - inst.model.transform_point3(p).z
         };
@@ -732,7 +774,7 @@ mod tests {
             &LodParams::default(),
         );
         assert_eq!(list.stats.instances_in_view, 1);
-        assert!(list.entries.iter().all(|e| e[1] & 0xffff == 0));
+        assert!(list.entries.iter().all(|e| tag_instance(e[1]) == 0));
     }
 
     #[test]
@@ -761,9 +803,13 @@ mod tests {
         );
         assert_eq!(far.stats.per_level[0], 0);
         assert!(far.stats.splats < 20);
-        assert!(far.entries.iter().all(|e| e[0] >= 200 && (e[1] >> 24) == 1));
+        assert!(
+            far.entries
+                .iter()
+                .all(|e| e[0] >= 200 && tag_level(e[1]) == 1)
+        );
         if let Some(e) = far.entries.first() {
-            assert!((e[1] >> 16) & 0xff > 0, "thinned splats get a boost");
+            assert!(tag_boost(e[1]) > 0, "thinned splats get a boost");
         }
     }
 
@@ -810,7 +856,7 @@ mod tests {
         assert!(list.stats.splats <= 20_000);
         assert!(list.stats.instances_in_view > 100, "{:?}", list.stats);
         // Every entry's instance index is valid.
-        assert!(list.entries.iter().all(|e| (e[1] & 0xffff) < 500));
+        assert!(list.entries.iter().all(|e| tag_instance(e[1]) < 500));
     }
 
     #[test]
@@ -982,7 +1028,7 @@ mod tests {
         assert!(
             near.entries
                 .iter()
-                .all(|e| pool.contains(&e[0]) == (e[1] >> 24 == 0))
+                .all(|e| pool.contains(&e[0]) == (tag_level(e[1]) == 0))
         );
         let mut wanted: Vec<u32> = near.wanted.iter().map(|w| w.leaf).collect();
         wanted.sort_unstable();
@@ -1022,7 +1068,11 @@ mod tests {
             };
             let list = build(&assets, &instances, &view, &params);
             assert!(list.stats.splats <= 8_000);
-            let near_n = list.entries.iter().filter(|e| e[1] & 0xffff == 0).count();
+            let near_n = list
+                .entries
+                .iter()
+                .filter(|e| tag_instance(e[1]) == 0)
+                .count();
             (near_n, list.stats.splats as usize - near_n)
         };
         let (even, close_up) = (split(0.0), split(1.0));
@@ -1058,11 +1108,66 @@ mod tests {
     }
 
     #[test]
+    fn a_large_one_level_asset_keeps_near_parts_and_thins_far_ones() {
+        let c = synthetic::terrain(40_000);
+        let a = Arc::new(SplatAsset::from_cloud_split("ground", &c, 2_000));
+        a.validate().unwrap();
+        assert!(a.leaves.len() >= 16, "split into {} leaves", a.leaves.len());
+        assert!(a.leaves.iter().all(|&l| a.range(l as usize, 0)[1] <= 2_000));
+        // Low over one corner, looking across the whole ground.
+        let b = a.bounds();
+        let eye = Vec3::new(b.min.x + 5.0, 8.0, b.min.z + 5.0);
+        let view = look_at(eye, Vec3::new(b.max.x, 0.0, b.max.z), 900.0);
+        let list = build(
+            std::slice::from_ref(&a),
+            &[Instance::new(0, Mat4::IDENTITY)],
+            &view,
+            &LodParams {
+                detail: 0.01,
+                ..Default::default()
+            },
+        );
+        // Share of each leaf that is drawn, nearest and farthest leaf.
+        let share = |leaf: u32| {
+            let [first, count] = a.range(leaf as usize, 0);
+            let drawn = list
+                .entries
+                .iter()
+                .filter(|e| (first..first + count).contains(&e[0]))
+                .count();
+            drawn as f32 / count as f32
+        };
+        let dist = |leaf: &u32| (a.nodes[*leaf as usize].center - eye).length();
+        let near = *a
+            .leaves
+            .iter()
+            .min_by(|x, y| dist(x).total_cmp(&dist(y)))
+            .unwrap();
+        let far = *a
+            .leaves
+            .iter()
+            .max_by(|x, y| dist(x).total_cmp(&dist(y)))
+            .unwrap();
+        assert!(share(near) > 0.9, "near leaf drawn {}", share(near));
+        assert!(
+            share(far) < share(near) / 4.0,
+            "far leaf drawn {}",
+            share(far)
+        );
+    }
+
+    #[test]
     fn boost_codes_round_trip() {
         assert_eq!(boost_code(1.0), 0);
         let c = boost_code(0.25); // 1/sqrt(0.25) = 2 -> code 32
         assert_eq!(c, 32);
         assert!((boost_of(c) - 2.0).abs() < 1e-6);
-        assert_eq!(tag(5, 32, 3), 5 | 32 << 16 | 3 << 24);
+        assert_eq!(tag(5, 32, 3), 5 | 32 << 20 | 3 << 28);
+        let t = tag(700_000, 200, 9);
+        assert_eq!(
+            (tag_instance(t), tag_boost(t), tag_level(t)),
+            (700_000, 200, 9)
+        );
+        assert_eq!(tag_level(tag(1, 0, 40)), 15);
     }
 }

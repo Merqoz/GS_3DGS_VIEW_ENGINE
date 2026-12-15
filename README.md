@@ -8,8 +8,9 @@ scenes with many objects.
 ![Viewer showing the demo scene as Gaussian splats](docs/viewer-splats.png)
 
 **Try it in your browser:** <https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/>
-([with the demo scene](https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/?demo)). It needs a browser
-with WebGPU; see [In the browser](#in-the-browser).
+([with the demo scene](https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/?demo), or
+[the Forest demo](https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/?forest): 100,000 trees). It needs
+a browser with WebGPU; see [In the browser](#in-the-browser).
 
 ## Status: milestone 2 – many objects
 
@@ -20,9 +21,23 @@ What works today:
   and 3, as a `.sog` bundle, a zip or a folder) including **Streamed SOG** scenes with their
   level-of-detail tree (`lod-meta.json`, e.g. SuperSplat / splat-transform LOD exports). Load several files at once; each becomes an
   object with its own transform, visibility and up axis.
-- **Copies (instances):** give any object a grid of copies, from 1 to 10,000. Copies share one
-  set of splat data on the GPU, so 500 copies of a 9-million-splat scan cost the same memory as
-  one.
+- **Copies (instances):** give any object a grid of copies, from 1 to 10,000, or place them
+  by hand with the object brush (up to about a million). Copies share one set of splat data on
+  the GPU, so 500 copies of a 9-million-splat scan cost the same memory as one.
+- **Object brush and ground plane (map editing):** add a generated flat ground (*Add ground
+  plane*, 2 × 2 km by default) and paint copies of any loaded object onto it, as with the
+  foliage and prefab brushes of the Far Cry or Unity editors: trees, bushes, rocks, houses. Press
+  **B**, then left drag paints and Shift + drag erases; brush radius, spacing between copies,
+  random turn and size range are kept per object (a house can stay unturned while trees vary).
+  *Scatter* spreads any number of copies over the ground, evenly or as *woods with clearings*
+  (meadows and glades, thinning out towards their edges), and Ctrl+Z undoes. Each copy stands
+  on the ground at the object's lowest splats.
+- **Forest demo:** 100,000 copies of one scanned tree in woods with clearings on the 2 × 2 km
+  ground, opened from a meadow at the edge of the woods. The 1.2-million-splat tree is stored
+  once; far trees are thinned and drawn as rounder, larger splats, near ones get the detail.
+
+  ![The Forest demo: 100,000 Sawara cypresses](docs/forest-demo.jpg)
+
 - **Level of detail with a splat budget:** every frame, each copy picks the detail its screen
   size needs from the scene's LOD tree (or by thinning, for plain PLY files), and one budget
   (4 million splats by default, 2 million in the browser) is shared by everything in view.
@@ -60,7 +75,8 @@ What works today:
 - **Background loading** with progress, drag and drop, screenshots, and a 1M-splat generated
   terrain for benchmarking. `gs-viewer --copies 500 scene.zip` opens a scene with 500 copies;
   `--view X,Y,Z,DISTANCE,YAW,PITCH` (or `?view=` in the browser) opens it at a viewpoint, as
-  shown and copied under *Camera*.
+  shown and copied under *Camera*; `--ground 1000 --scatter 100000 tree.sog` (or `?ground` and
+  `?scatter=` with a dropped file) spreads copies of a file over a new ground.
 - **Runs in the browser too** (WebAssembly + WebGPU), published with GitHub Pages.
 
 ## Quick start
@@ -71,6 +87,7 @@ What works today:
 ```sh
 cargo run --release -p gs-viewer -- path/to/scene.ply        # one or more files
 cargo run --release -p gs-viewer -- --demo                   # built-in test scene
+cargo run --release -p gs-viewer -- --forest                 # Forest demo (100,000 trees)
 cargo run --release -p gs-viewer -- --terrain 2000000        # performance test
 ```
 
@@ -89,13 +106,17 @@ Linux in GitHub Actions (**Actions → CI → Artifacts**), so you can try it wi
 | 1 / 2 / 3 | Splats / Solid / Point cloud |
 | M | Point cloud while moving |
 | Ctrl+O | Open files (or drop them on the window) |
+| B (Esc) | Object brush on / off: paints copies of the object picked under *Object brush* |
+| Left drag / Shift + left drag | (brush on) paint / erase copies; Alt + drag or middle drag orbits |
+| [ ] or - + | (brush on) smaller / bigger brush |
+| Ctrl+Z | Undo the last stroke, scatter or clear |
 
 ## In the browser
 
 The same viewer runs as a web page: <https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/>. Drop `.ply`
 or `.splat` files on it, or use **Open…**. The files are read by your browser and stay on your
-computer; nothing is uploaded. Add `?demo` or `?terrain=1000000` to the address to load a test
-scene at start-up.
+computer; nothing is uploaded. Add `?demo`, `?forest` or `?terrain=1000000` to the address to
+load a test scene at start-up. The Forest demo downloads its tree (20 MB) from the site.
 
 It needs **WebGPU** (the renderer uses compute shaders, which WebGL lacks): Chrome or Edge 113+
 on Windows, macOS and ChromeOS, Chrome 121+ on Android, Safari 26 (macOS, iOS and iPadOS 26),
@@ -140,18 +161,22 @@ crates/
 
 A loaded file becomes an **asset**: its splats as 40-byte records (f32 position, f16 rotation,
 log-scale, opacity and colour, plus an index into a shared SH table), grouped by LOD level, and
-a tree whose every node knows its range of records at each level. SOG scenes bring their own
-tree; a PLY file is a one-node tree. The records of each leaf are shuffled once at load time, so
-any prefix of a leaf is an unbiased sample of it. Assets are uploaded once; objects and their
-copies are **instances** that point at them.
+a tree whose every node knows its range of records at each level. Streamed SOG scenes bring
+their own tree; a PLY file or a plain SOG is split by position into a tree of 16,384-splat
+leaves, so its far parts can be thinned while the near ones keep their detail. The records of
+each leaf are shuffled once at load time, so any prefix of a leaf is an unbiased sample of it.
+Assets are uploaded once; objects and their copies are **instances** that point at them. The
+instances stay on the GPU and change only together with a new draw list built for them, so
+painting a hundred thousand copies never shows a list with the wrong ones.
 
 Every frame:
 
 1. **Choose and sort** (background thread; in the browser, between frames). Each instance walks
    its asset's tree: nodes outside the view are skipped; a node's screen size picks the coarsest
    level that still gives about `detail` splats per pixel; a far-away instance stops at the root
-   and draws a thinned prefix of each leaf, with the remaining splats drawn larger to keep the
-   coverage. `detail` is lowered until everything fits the budget. The chosen splats of all
+   and draws a thinned prefix of each leaf, with the remaining splats drawn larger (and rounder:
+   each now stands for its neighbourhood, not a single needle) to keep the coverage. `detail`
+   is lowered until everything fits the budget. The chosen splats of all
    instances are then sorted together, back to front, with a counting sort on 16-bit keys taken
    from the float bits of the depth (fine precision up close, kilometres of background still
    fit). For 500 copies of a 9.4M-splat scan this takes 5–35 ms, and on the desktop the UI never
@@ -198,6 +223,9 @@ You can render a PNG without a window, and look into a scene file or time the LO
 cargo run --release -p gs-render --example snapshot -- --input scene.zip --copies 500 --crop --out shot.png
 cargo run --release -p gs-render --example snapshot -- --input scene.zip --fine-distance 20 \
     --eye 3.5,3,4.5 --target 1,2.3,0 --lod-colors --out close.png   # streams the finest level
+cargo run --release -p gs-render --example snapshot -- --input assets/demo/sawara-cypress.sog \
+    --ground 1000 --scatter 100000 --woodland --background 0.68,0.76,0.84 --fine-distance 370 \
+    --eye 0,7,-240 --target 85,9,-240 --out forest.png              # the Forest demo's view
 cargo run --release -p gs-core --example inspect -- scene.zip
 cargo run --release -p gs-core --example lod_bench -- scene.zip --copies 500
 ```
@@ -213,7 +241,11 @@ cargo run --release -p gs-core --example lod_bench -- scene.zip --copies 500
 5. ~~Web build (WASM + WebGPU) on GitHub Pages~~; ~~SuperSplat compressed PLY~~; SPZ and glTF
    `KHR_gaussian_splatting` import
 6. Editing (lasso, export) and LAS/LAZ point clouds
+7. Map editing: ~~object brush, ground plane, scatter with clearings~~; ground with height,
+   saving and loading maps
 
 ## License
 
-Not chosen yet.
+Not chosen yet. The Forest demo's tree, `assets/demo/sawara-cypress.sog`, is "Sawara Cypress
+(Chamaecyparis pisifera)" by Casey Tree Specialists, CC BY 4.0
+([source](https://superspl.at/scene/ff38c748), see [its credits](assets/demo/CREDITS.md)).

@@ -19,6 +19,11 @@ struct Globals {
     counts: vec4<u32>,
     // records per splat page, page count, unused, unused
     pages: vec4<u32>,
+    // view with the instance anchor added back; instance transforms are
+    // relative to the anchor (see Instance in preprocess.wgsl)
+    view_anchor: mat4x4<f32>,
+    // camera position relative to the anchor
+    camera_anchor: vec4<f32>,
 };
 
 const FLAG_NORMALIZED_KERNEL: u32 = 1u;

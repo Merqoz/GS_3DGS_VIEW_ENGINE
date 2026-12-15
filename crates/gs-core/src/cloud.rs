@@ -175,6 +175,10 @@ impl Aabb {
         }
     }
 
+    pub fn contains(&self, p: Vec3) -> bool {
+        p.cmpge(self.min).all() && p.cmple(self.max).all()
+    }
+
     pub fn union(&self, other: &Aabb) -> Aabb {
         if !self.is_valid() {
             return *other;

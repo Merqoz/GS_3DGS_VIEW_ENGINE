@@ -1,11 +1,14 @@
 //! GS 3DGS View Engine – viewer for the desktop and the browser.
 //!
-//! * Desktop: `gs-viewer [--copies N] [--view V] [--demo] [--terrain N] [FILE]...` where
-//!   FILE is a `.ply`, `.splat`, `.sog`, a zipped SOG scene or a `lod-meta.json`.
+//! * Desktop: `gs-viewer [--copies N] [--view V] [--demo] [--terrain N]
+//!   [--ground HALF] [--scatter N] [--forest] [FILE]...` where FILE is a `.ply`, `.splat`,
+//!   `.sog`, a zipped SOG scene or a `lod-meta.json`.
 //! * Browser: `trunk build --release` in this folder (see `index.html`). In the
 //!   page URL, `?demo` or `?terrain=N` loads a scene at start-up and
 //!   `?copies=N` gives it N copies; `?view=X,Y,Z,DIST,YAW,PITCH` sets the
-//!   camera (as shown under "Camera" in the side panel).
+//!   camera (as shown under "Camera" in the side panel); `?ground=HALF` adds
+//!   a ground plane and `?scatter=N` spreads N copies of the first object
+//!   loaded (a dropped file) over it; `?forest` starts the Forest demo.
 
 mod app;
 mod camera;
@@ -25,6 +28,12 @@ pub enum StartItem {
     /// Camera once the first object is in: orbit centre x, y, z, distance,
     /// yaw and pitch in degrees (see "Camera" in the side panel).
     View([f32; 6]),
+    /// A ground plane of this half size (m) around the origin.
+    Ground(f32),
+    /// This many brush copies of the first object loaded, over the ground.
+    Scatter(u32),
+    /// The Forest demo (100,000 trees).
+    Forest,
 }
 
 /// Parses a view: six comma-separated numbers.

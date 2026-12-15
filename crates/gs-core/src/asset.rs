@@ -101,6 +101,9 @@ pub struct SplatAsset {
     pub stream: Option<Arc<StreamInfo>>,
 }
 
+/// Most splats per leaf when a one-level asset is split into a tree.
+pub const LEAF_SPLATS: usize = 16_384;
+
 /// Seed for shuffling the run of leaf `leaf` (position in `leaves`) at a level.
 pub(crate) fn run_seed(leaf: usize, slot: usize) -> u64 {
     (leaf as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ slot as u64
@@ -121,6 +124,11 @@ pub(crate) fn shuffle(run: &mut [SplatRecord], seed: u64) {
 impl SplatAsset {
     /// Wraps a single cloud: one level, one node.
     pub fn from_cloud(name: impl Into<String>, cloud: &SplatCloud) -> Self {
+        Self::from_cloud_split(name, cloud, LEAF_SPLATS)
+    }
+
+    /// [`from_cloud`](Self::from_cloud) with at most `max_leaf` splats per tree leaf.
+    pub fn from_cloud_split(name: impl Into<String>, cloud: &SplatCloud, max_leaf: usize) -> Self {
         let n = cloud.len();
         let degree = cloud.sh_degree.min(3);
         let mut sh_rows = Vec::with_capacity(n * record::sh_words(degree));
@@ -170,8 +178,81 @@ impl SplatAsset {
             leaf_span: Vec::new(),
             stream: None,
         };
+        asset.split_spatially(max_leaf);
         asset.finish();
         asset
+    }
+
+    /// Splits a one-node, one-level asset into a tree (halving along the
+    /// longest axis at the median) with at most `max_leaf` splats per leaf,
+    /// so level of detail can thin its far parts and keep its near ones: a
+    /// large PLY scan or a ground plane is no longer thinned as one piece.
+    /// Call before [`finish`](Self::finish).
+    pub fn split_spatially(&mut self, max_leaf: usize) {
+        let n = self.records.len();
+        if self.nodes.len() != 1 || self.levels.len() != 1 || n <= max_leaf.max(1) {
+            return;
+        }
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        let mut nodes = Vec::new();
+        let mut ranges = Vec::new();
+        self.split_node(&mut order, 0, max_leaf.max(1), &mut nodes, &mut ranges);
+        // Records in depth-first leaf order: every node's records are contiguous.
+        self.records = order.iter().map(|&i| self.records[i as usize]).collect();
+        self.nodes = nodes;
+        self.ranges = ranges;
+    }
+
+    fn split_node(
+        &self,
+        order: &mut [u32],
+        first: u32,
+        max_leaf: usize,
+        nodes: &mut Vec<LodNode>,
+        ranges: &mut Vec<[u32; 2]>,
+    ) -> u32 {
+        let me = nodes.len() as u32;
+        let placeholder = LodNode::new(Aabb::EMPTY, None);
+        nodes.push(placeholder);
+        ranges.push([first, order.len() as u32]);
+        let pos = |i: u32| Vec3::from_array(self.records[i as usize].pos);
+        if order.len() <= max_leaf {
+            // Bounds include each splat's extent (3 sigma of its largest axis).
+            let mut b = Aabb::EMPTY;
+            for &i in order.iter() {
+                let ls = self.records[i as usize].log_scale();
+                let reach = 3.0 * ls[0].max(ls[1]).max(ls[2]).min(20.0).exp();
+                let p = pos(i);
+                if reach.is_finite() {
+                    b.extend(p - Vec3::splat(reach));
+                    b.extend(p + Vec3::splat(reach));
+                } else {
+                    b.extend(p);
+                }
+            }
+            nodes[me as usize] = LodNode::new(b, None);
+            return me;
+        }
+        let mut centers = Aabb::EMPTY;
+        for &i in order.iter() {
+            centers.extend(pos(i));
+        }
+        let size = centers.size();
+        let axis = if size.x >= size.y && size.x >= size.z {
+            0
+        } else if size.y >= size.z {
+            1
+        } else {
+            2
+        };
+        let mid = order.len() / 2;
+        order.select_nth_unstable_by(mid, |&a, &b| pos(a)[axis].total_cmp(&pos(b)[axis]));
+        let (left, right) = order.split_at_mut(mid);
+        let a = self.split_node(left, first, max_leaf, nodes, ranges);
+        let b = self.split_node(right, first + mid as u32, max_leaf, nodes, ranges);
+        let bounds = nodes[a as usize].bounds.union(&nodes[b as usize].bounds);
+        nodes[me as usize] = LodNode::new(bounds, Some([a, b]));
+        me
     }
 
     /// Fills `leaves` / `leaf_span` and shuffles every leaf's records (per

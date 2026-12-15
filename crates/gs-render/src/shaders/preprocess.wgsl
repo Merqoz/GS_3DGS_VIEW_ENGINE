@@ -15,14 +15,14 @@
 //   9     base colour b, unused (f16x2)
 //
 // Draw entry (see gs_core::lod::DrawEntry): x = record index in its asset,
-// y = instance (bits 0-15) | size boost code (16-23, scale x 2^(code / 32))
-// | LOD level slot (24-31, finest = 0).
+// y = instance (bits 0-19) | size boost code (20-27, scale x 2^(code / 32))
+// | LOD level (28-31, finest = 0).
 
 struct Instance {
-    // asset -> view
-    model_view: mat4x4<f32>,
-    // camera position in asset space
-    camera_local: vec4<f32>,
+    // asset -> world, relative to the anchor (globals.view_anchor)
+    model: mat4x4<f32>,
+    // its inverse: world (relative to the anchor) -> asset
+    model_inv: mat4x4<f32>,
     // x = first record of the asset, y = first SH row, z = 1 if valid
     bases: vec4<u32>,
 };
@@ -183,7 +183,7 @@ fn preprocess(
     }
     let flags = globals.counts.w;
     let entry = entries[i];
-    let instance_index = entry.y & 0xffffu;
+    let instance_index = entry.y & 0xfffffu;
     if (instance_index >= arrayLength(&instances)) {
         write_culled(i);
         return;
@@ -193,7 +193,7 @@ fn preprocess(
         write_culled(i);
         return;
     }
-    let boost = exp2(f32((entry.y >> 16u) & 0xffu) / 32.0);
+    let boost = exp2(f32((entry.y >> 20u) & 0xffu) / 32.0);
     let global = inst.bases.x + entry.x;
     let per_page = max(globals.pages.x, 1u);
     let rec = load_record(global / per_page, global % per_page);
@@ -216,7 +216,7 @@ fn preprocess(
         bitcast<f32>(w[1]),
         bitcast<f32>(w[2]),
     );
-    let model_view = inst.model_view;
+    let model_view = globals.view_anchor * inst.model;
     let t4 = model_view * vec4<f32>(pos, 1.0);
     let t = t4.xyz;
     let depth = -t.z;
@@ -234,6 +234,16 @@ fn preprocess(
     let scale_xy = unpack2x16float(w[6]);
     // Thinned (far, low-detail) splats are drawn larger to keep the coverage.
     var s = exp(vec3<f32>(scale_xy.x, scale_xy.y, scale_z_opacity.x)) * (globals.shape.x * boost);
+    // Each one now stands for its neighbourhood, not for its own needle or
+    // flake: the more thinned, the rounder (towards the geometric mean of the
+    // two largest axes, which keeps the face-on area), so far copies read as
+    // soft volumes instead of streaks. Fully round from 8x thinning.
+    if (boost > 1.0) {
+        let large = max(max(s.x, s.y), s.z);
+        let middle = max(min(s.x, s.y), min(max(s.x, s.y), s.z));
+        let round = clamp(log2(boost) / 3.0, 0.0, 1.0);
+        s = mix(s, vec3<f32>(sqrt(large * middle)), round);
+    }
     // De-spike: limit each axis to (max stretch x median axis) so needle-shaped
     // splats become disc-like; surface discs (max ~ median) are untouched.
     let max_stretch = globals.shape.y;
@@ -315,11 +325,12 @@ fn preprocess(
     let degree = globals.counts.y;
     let sh_row = w[3];
     if (degree > 0u && sh_row != NO_SH && has_flag(flags, FLAG_USE_SH)) {
-        let dir = normalize(pos - inst.camera_local.xyz);
+        let camera_local = (inst.model_inv * vec4<f32>(globals.camera_anchor.xyz, 1.0)).xyz;
+        let dir = normalize(pos - camera_local);
         color = color + sh_rest_color((inst.bases.y + sh_row) * globals.counts.z, degree, dir);
     }
     if (has_flag(flags, FLAG_LOD_COLORS)) {
-        color = mix(color, lod_color(entry.y >> 24u), 0.75);
+        color = mix(color, lod_color(entry.y >> 28u), 0.75);
     }
     color = max(color, vec3<f32>(0.0));
     if (has_flag(flags, FLAG_LINEAR_OUTPUT)) {

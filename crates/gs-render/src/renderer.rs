@@ -45,16 +45,24 @@ struct Globals {
     misc: [f32; 4],
     counts: [u32; 4],
     pages: [u32; 4],
+    /// The view with the instance anchor added back (see `InstanceGpu`).
+    view_anchor: [[f32; 4]; 4],
+    /// Camera position relative to the anchor.
+    camera_anchor: [f32; 4],
 }
 
+/// One instance on the GPU. It does not change with the camera: transforms
+/// are relative to an anchor (the middle of all instances, in f64) and the
+/// view is applied per splat, so copies far from the origin stay sharp and
+/// moving the camera uploads nothing per instance.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct InstanceGpu {
-    /// Asset-to-view transform (computed in f64 on the CPU for precision far
-    /// from the origin).
-    model_view: [[f32; 4]; 4],
-    /// Camera position in asset space (for view-dependent colour).
-    camera_local: [f32; 4],
+    /// Asset-to-world transform, relative to the anchor.
+    model: [[f32; 4]; 4],
+    /// Its inverse (world relative to the anchor to asset), for the camera
+    /// position in asset space (view-dependent colour).
+    model_inv: [[f32; 4]; 4],
     /// x = first record of the asset, y = first SH row, z = 1 if valid.
     bases: [u32; 4],
 }
@@ -203,6 +211,11 @@ pub struct Renderer {
     targets: Option<Targets>,
     draw_len: u32,
     page_limit: Option<usize>,
+    /// Instances set with `set_instances`, uploaded when `instances_dirty`.
+    instances: Vec<InstanceInput>,
+    instances_dirty: bool,
+    /// Middle of the instances (f64); GPU transforms are relative to it.
+    anchor: DVec3,
 }
 
 fn storage_entry(
@@ -409,6 +422,9 @@ impl Renderer {
             targets: None,
             draw_len: 0,
             page_limit: None,
+            instances: Vec::new(),
+            instances_dirty: true,
+            anchor: DVec3::ZERO,
         }
     }
 
@@ -444,6 +460,13 @@ impl Renderer {
         (self.max_binding() / PROJECTED_BYTES).min(u32::MAX as u64) as u32
     }
 
+    /// The most instances a draw list can refer to on this GPU (the draw
+    /// entry's instance bits, or the instance buffer's binding limit).
+    pub fn max_instances(&self) -> u32 {
+        let fit = self.max_binding() / std::mem::size_of::<InstanceGpu>() as u64;
+        fit.min(gs_core::lod::MAX_INSTANCES as u64) as u32
+    }
+
     /// Uploads the assets that instances will refer to (by position in
     /// `assets`). Replaces the previous scene and forgets the draw list.
     pub fn upload_assets(&mut self, assets: &[&SplatAsset]) -> Result<SceneInfo, UploadError> {
@@ -462,6 +485,7 @@ impl Renderer {
         self.scene = None;
         self.draw = None;
         self.draw_len = 0;
+        self.instances_dirty = true;
         let n: usize = assets.iter().map(|a| a.len()).sum();
         if n == 0 {
             return Ok(SceneInfo::default());
@@ -652,6 +676,7 @@ impl Renderer {
 
     /// Removes the scene from the GPU.
     pub fn clear_scene(&mut self) {
+        self.instances_dirty = true;
         self.scene = None;
         self.draw = None;
         self.draw_len = 0;
@@ -682,10 +707,14 @@ impl Renderer {
             }
         };
         let entry_capacity = grow(entries, old_entries, 1 << 16).min(max_entries);
-        let instance_capacity = grow(instances, old_instances, 64);
+        let instance_capacity = grow(instances, old_instances, 64).min(self.max_instances().max(1));
         let device = &self.device;
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let old = self.draw.take();
+        let old_instances_buf = match &old {
+            Some(d) if d.instance_capacity == instance_capacity => Some(d.instances_buf.clone()),
+            _ => None,
+        };
         let (entries_buf, projected_buf, kept_list) = match old {
             Some(d) if d.entry_capacity == entry_capacity => (d.entries_buf, d.projected_buf, true),
             _ => (
@@ -704,12 +733,18 @@ impl Renderer {
                 false,
             ),
         };
-        let instances_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gs instances"),
-            size: (instance_capacity as usize * std::mem::size_of::<InstanceGpu>()) as u64,
-            usage: storage,
-            mapped_at_creation: false,
-        });
+        let instances_buf = match old_instances_buf {
+            Some(b) => b,
+            None => {
+                self.instances_dirty = true;
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gs instances"),
+                    size: (instance_capacity as usize * std::mem::size_of::<InstanceGpu>()) as u64,
+                    usage: storage,
+                    mapped_at_creation: false,
+                })
+            }
+        };
         fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
                 binding,
@@ -839,19 +874,90 @@ impl Renderer {
         });
     }
 
-    /// Renders one frame into the offscreen image. Call [`Self::screen_resolve`]
-    /// or [`Self::capture_rgba8`] afterwards to show or read it.
+    /// Sets the instances the draw list refers to (by position). They stay
+    /// on the GPU until changed, so call this only when they change.
+    pub fn set_instances(&mut self, instances: &[InstanceInput]) {
+        self.instances.clear();
+        self.instances.extend_from_slice(instances);
+        self.instances_dirty = true;
+    }
+
+    /// Uploads the instances if they (or the buffers holding them) changed.
+    fn upload_instances(&mut self) {
+        if self.scene.is_none() {
+            return;
+        }
+        let entries = self.draw.as_ref().map_or(0, |d| d.entry_capacity);
+        let max = self.max_instances() as usize;
+        if self.instances.len() > max {
+            log::warn!(
+                "{} instances, but the GPU takes {max}; the rest are not drawn",
+                self.instances.len()
+            );
+            self.instances.truncate(max);
+        }
+        self.ensure_draw_buffers(entries, self.instances.len().max(1) as u32);
+        let (Some(scene), Some(draw)) = (&self.scene, &self.draw) else {
+            return;
+        };
+        if !self.instances_dirty {
+            return;
+        }
+        // Anchor: the middle of all instance origins, so the f32 transforms
+        // stay small even for scenes far from the world origin.
+        let (mut lo, mut hi) = (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN));
+        for inst in &self.instances {
+            let t = inst.model.w_axis.truncate().as_dvec3();
+            lo = lo.min(t);
+            hi = hi.max(t);
+        }
+        self.anchor = if self.instances.is_empty() {
+            DVec3::ZERO
+        } else {
+            (lo + hi) * 0.5
+        };
+        let to_anchor = DMat4::from_translation(-self.anchor);
+        let mut gpu: Vec<InstanceGpu> = self
+            .instances
+            .iter()
+            .map(|inst| {
+                let model = to_anchor * inst.model.as_dmat4();
+                InstanceGpu {
+                    model: model.as_mat4().to_cols_array_2d(),
+                    model_inv: model.inverse().as_mat4().to_cols_array_2d(),
+                    bases: match scene.bases.get(inst.asset as usize) {
+                        Some(&[splats, rows]) => [splats, rows, 1, 0],
+                        None => [0, 0, 0, 0],
+                    },
+                }
+            })
+            .collect();
+        if gpu.is_empty() {
+            gpu.push(InstanceGpu::zeroed());
+        }
+        self.queue
+            .write_buffer(&draw.instances_buf, 0, bytemuck::cast_slice(&gpu));
+        self.instances_dirty = false;
+    }
+
+    /// Sets `instances` and renders (for one-off frames; an interactive app
+    /// calls [`Self::set_instances`] when they change and [`Self::render_frame`]).
     pub fn render(
         &mut self,
         frame: &FrameInput,
         settings: &RenderSettings,
         instances: &[InstanceInput],
     ) -> FrameStats {
+        self.set_instances(instances);
+        self.render_frame(frame, settings)
+    }
+
+    /// Renders one frame of the instances set last into the offscreen image.
+    /// Call [`Self::screen_resolve`] or [`Self::capture_rgba8`] afterwards to
+    /// show or read it.
+    pub fn render_frame(&mut self, frame: &FrameInput, settings: &RenderSettings) -> FrameStats {
         self.ensure_targets(frame.size);
-        if self.scene.is_some() {
-            let entries = self.draw.as_ref().map_or(0, |d| d.entry_capacity);
-            self.ensure_draw_buffers(entries, instances.len().max(1) as u32);
-        }
+        self.upload_instances();
         let targets = self.targets.as_ref().expect("targets were just created");
         let [w, h] = targets.size;
         let linear = !settings.web_exact_tones;
@@ -946,34 +1052,17 @@ impl Renderer {
                 misc: [settings.solid_scale, frame.near, 0.0, 0.0],
                 counts: [n, sh_degree as u32, scene.sh_stride, flags],
                 pages: [scene.records_per_page, SPLAT_PAGES as u32, 0, 0],
+                // In f64, so the anchor offset cancels exactly.
+                view_anchor: (frame.view.as_dmat4() * DMat4::from_translation(self.anchor))
+                    .as_mat4()
+                    .to_cols_array_2d(),
+                camera_anchor: {
+                    let c = frame.camera_position.as_dvec3() - self.anchor;
+                    [c.x as f32, c.y as f32, c.z as f32, 0.0]
+                },
             };
             self.queue
                 .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
-
-            // Per-instance data, in f64 so copies far from the origin stay sharp.
-            let view = frame.view.as_dmat4();
-            let camera = frame.camera_position.as_dvec3();
-            let mut gpu_instances: Vec<InstanceGpu> = instances
-                .iter()
-                .map(|inst| {
-                    let model: DMat4 = inst.model.as_dmat4();
-                    let base = scene.bases.get(inst.asset as usize).copied();
-                    let local: DVec3 = model.inverse().transform_point3(camera);
-                    InstanceGpu {
-                        model_view: (view * model).as_mat4().to_cols_array_2d(),
-                        camera_local: [local.x as f32, local.y as f32, local.z as f32, 0.0],
-                        bases: match base {
-                            Some([splats, rows]) => [splats, rows, 1, 0],
-                            None => [0, 0, 0, 0],
-                        },
-                    }
-                })
-                .collect();
-            if gpu_instances.is_empty() {
-                gpu_instances.push(InstanceGpu::zeroed());
-            }
-            self.queue
-                .write_buffer(&draw.instances_buf, 0, bytemuck::cast_slice(&gpu_instances));
 
             // Preprocess. 2D dispatch so lists above 16.7M entries still fit
             // the 65,535 workgroups-per-dimension limit.

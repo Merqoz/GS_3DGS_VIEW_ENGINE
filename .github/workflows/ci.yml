@@ -43,7 +43,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p gs-viewer
+      # The Forest demo looks for its tree in demo/ next to the app.
+      - name: Add the demo assets
+        shell: bash
+        run: cp -r assets/demo target/release/demo
       - uses: actions/upload-artifact@v7
         with:
           name: gs-viewer-${{ runner.os }}
-          path: target/release/${{ matrix.exe }}
+          path: |
+            target/release/${{ matrix.exe }}
+            target/release/demo/

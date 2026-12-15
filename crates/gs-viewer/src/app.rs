@@ -13,6 +13,7 @@ use web_time::{Duration, Instant};
 
 use eframe::{egui, egui_wgpu, wgpu};
 use glam::Vec3;
+use gs_core::forest::{self, Grid, Placement, Rng};
 use gs_core::lod::{Instance, LodParams, LodStats};
 use gs_core::sort::{SortJob, SortWorker, spawn_sort_worker};
 use gs_core::stream::{AssetPoolBases, Streamer};
@@ -52,6 +53,10 @@ struct LoadJob {
     up_axis: UpAxis,
     progress: Arc<AtomicU32>,
     state: LoadState,
+    /// Makes the ground plane (see `ViewerApp::set_ground`).
+    ground: bool,
+    /// Copies to place once the object is in.
+    scatter: Option<ScatterPlan>,
 }
 
 enum LoadState {
@@ -101,9 +106,8 @@ struct ListKey {
     scene_gen: u64,
     size: [u32; 2],
     view: [f32; 16],
-    /// Asset, transform, crop box and finest-detail distance of every
-    /// instance (copies of visible objects).
-    instances: Vec<(u32, [f32; 16], [f32; 6], f32)>,
+    /// The instances (copies of visible objects): `ViewerApp::instances_gen`.
+    instances_gen: u64,
     params: LodParams,
     /// Streamed runs on the GPU (`Streamer::generation`).
     stream_gen: u64,
@@ -116,20 +120,116 @@ impl ListKey {
         self.scene_gen == other.scene_gen
             && self.size == other.size
             && self.view == other.view
-            && self.instances == other.instances
+            && self.instances_gen == other.instances_gen
             && self.params == other.params
     }
+}
 
-    /// Same instances in the same order (the list's instance indices stay valid).
-    fn same_instances(&self, other: &ListKey) -> bool {
-        self.scene_gen == other.scene_gen
-            && self.instances.len() == other.instances.len()
-            && self
-                .instances
-                .iter()
-                .zip(&other.instances)
-                .all(|(a, b)| a.0 == b.0)
+/// What an object's instances depend on. Compared every frame (cheap); the
+/// instance list is rebuilt only when it changes.
+#[derive(Clone, PartialEq)]
+struct ObjectSig {
+    id: u64,
+    asset: u32,
+    visible: bool,
+    transform: gs_core::Transform,
+    copies: gs_core::Copies,
+    crop: Option<Aabb>,
+    fine_distance: f32,
+    /// `placements_rev` and the number of placements.
+    placements: (u64, usize),
+    ground_anchor: Vec3,
+}
+
+/// A sort running on the worker.
+struct InFlight {
+    id: u64,
+    key: ListKey,
+    /// The stream pool's eviction epoch its views were taken at.
+    epoch: u64,
+    /// The instances it sorts: uploaded together with its list, so the list
+    /// on screen always matches the instances on the GPU.
+    instances: Arc<Vec<Instance>>,
+}
+
+/// The object brush: paints copies of the selected object onto the ground,
+/// like the foliage and prefab brushes of map editors. Works for any
+/// object (trees, rocks, houses); each object keeps its own settings
+/// (`SceneObject::brush`).
+struct BrushTool {
+    /// The left button paints instead of orbiting (B).
+    active: bool,
+    rng: Rng,
+    /// Neighbour lookup for spacing: the object id, `placements_rev` and
+    /// spacing it was built for.
+    grid: Option<(u64, u64, f32, Grid)>,
+    /// Where the pointer meets the ground, while it is over the view.
+    hover: Option<Vec3>,
+    /// The stroke erases (Shift held when it started).
+    erasing: bool,
+    /// The stroke under way: object id and its `placements_rev` at the start.
+    stroke: Option<(u64, u64)>,
+    /// Where the stroke's last dab went.
+    last_dab: Option<Vec3>,
+    /// Bumped for each scatter (a new pattern each time).
+    seed: u64,
+    /// Copies the scatter button places.
+    scatter_count: u32,
+    /// Scatter as woods with clearings and meadows instead of evenly.
+    clearings: bool,
+    /// Placements before each stroke, scatter or clear, newest last (Ctrl+Z).
+    undo: Vec<(u64, Vec<Placement>)>,
+    /// Half the side of the ground plane to add.
+    ground_half: f32,
+    /// The ground plane object, once added.
+    ground: Option<u64>,
+}
+
+impl Default for BrushTool {
+    fn default() -> Self {
+        Self {
+            active: false,
+            rng: Rng::new(0x5eed),
+            grid: None,
+            hover: None,
+            erasing: false,
+            stroke: None,
+            last_dab: None,
+            seed: 0,
+            scatter_count: 100_000,
+            clearings: false,
+            undo: Vec::new(),
+            ground_half: 1000.0,
+            ground: None,
+        }
     }
+}
+
+/// Undo steps kept (each holds one object's placements).
+const UNDO_STEPS: usize = 16;
+
+/// The Forest demo: copies of one tree (`assets/demo`, served as `demo/` on
+/// the web site) in woods with clearings on a generated ground.
+const FOREST_TREE: &str = "sawara-cypress.sog";
+const FOREST_COPIES: u32 = 100_000;
+const FOREST_GROUND_HALF: f32 = 1000.0;
+/// Seen from a meadow, across to the edge of the woods: eye and look-at point.
+const FOREST_EYE: Vec3 = Vec3::new(0.0, 7.0, -240.0);
+const FOREST_LOOK: Vec3 = Vec3::new(85.0, 9.0, -240.0);
+/// A hazy sky instead of the night-dark default background.
+const FOREST_SKY: [f32; 3] = [0.68, 0.76, 0.84];
+const FOREST_CREDIT: (&str, &str) = (
+    "Sawara Cypress by Casey Tree Specialists, CC BY 4.0",
+    "https://superspl.at/scene/ff38c748",
+);
+
+/// Copies placed once an object has loaded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ScatterPlan {
+    /// Spread evenly over the ground (`--scatter N`).
+    Even(u32),
+    /// The Forest demo: woods with clearings, then the demo's view.
+    Forest,
 }
 
 /// Everything a rendered frame depends on: when it is unchanged, the last
@@ -140,8 +240,7 @@ struct RenderKey {
     proj: [f32; 16],
     size: [u32; 2],
     settings: RenderSettings,
-    instances: Vec<(u32, [f32; 16])>,
-    /// `ViewerApp::gpu_gen` (draw list, streamed blocks, scene).
+    /// `ViewerApp::gpu_gen` (draw list with its instances, streamed blocks, scene).
     gpu_gen: u64,
 }
 
@@ -170,9 +269,18 @@ pub struct ViewerApp {
     asset_of_object: Vec<u32>,
     sorter: SortWorker,
     next_job: u64,
-    /// The sort running: job id, its key, and the stream pool's eviction
-    /// epoch its views were taken at.
-    in_flight: Option<(u64, ListKey, u64)>,
+    in_flight: Option<InFlight>,
+    /// Every copy of every visible object, in a stable order; rebuilt when
+    /// `instance_sig` changes.
+    instances: Arc<Vec<Instance>>,
+    instance_sig: Vec<ObjectSig>,
+    /// Bumped whenever `instances` is rebuilt.
+    instances_gen: u64,
+    /// `instances_gen` of the instances on the GPU (those of the list there).
+    gpu_instances_gen: Option<u64>,
+    /// There are more copies than the GPU can take; the rest are not drawn.
+    instances_cut: bool,
+    brush: BrushTool,
     /// The key the uploaded draw list was built for.
     sorted: Option<ListKey>,
     sort_time: Duration,
@@ -203,6 +311,15 @@ pub struct ViewerApp {
     new_object_copies: u32,
     /// Camera to use once the first object is in (`--view` / `?view=`).
     pending_view: Option<[f32; 6]>,
+    /// A start-up view was asked for (then scattering does not reframe).
+    view_requested: bool,
+    /// Copies to place once their object (or, for `None`, the first object
+    /// that is not the ground) and the ground are in.
+    pending_scatter: Option<(Option<u64>, ScatterPlan)>,
+    /// Credits shown with objects: object id, text, link.
+    credits: Vec<(u64, &'static str, &'static str)>,
+    /// A file being downloaded (the browser's Forest demo).
+    downloading: Option<String>,
 
     camera: OrbitCamera,
     fly_speed: f32,
@@ -270,6 +387,12 @@ impl ViewerApp {
             sorter,
             next_job: 1,
             in_flight: None,
+            instances: Arc::new(Vec::new()),
+            instance_sig: Vec::new(),
+            instances_gen: 0,
+            gpu_instances_gen: None,
+            instances_cut: false,
+            brush: BrushTool::default(),
             sorted: None,
             sort_time: Duration::ZERO,
             list_stats: LodStats::default(),
@@ -300,6 +423,10 @@ impl ViewerApp {
             ctx: cc.egui_ctx.clone(),
             new_object_copies: 1,
             pending_view: None,
+            view_requested: false,
+            pending_scatter: None,
+            credits: Vec::new(),
+            downloading: None,
             camera: OrbitCamera::default(),
             fly_speed: 1.0,
             settings: RenderSettings::default(),
@@ -332,7 +459,16 @@ impl ViewerApp {
                 StartItem::Demo => app.load_demo(&cc.egui_ctx),
                 StartItem::Terrain(n) => app.load_terrain(&cc.egui_ctx, n),
                 StartItem::Copies(n) => app.new_object_copies = n.clamp(1, 10_000),
-                StartItem::View(v) => app.pending_view = Some(v),
+                StartItem::View(v) => {
+                    app.pending_view = Some(v);
+                    app.view_requested = true;
+                }
+                StartItem::Ground(half) => {
+                    app.brush.ground_half = half;
+                    app.add_ground(&cc.egui_ctx);
+                }
+                StartItem::Scatter(n) => app.pending_scatter = Some((None, ScatterPlan::Even(n))),
+                StartItem::Forest => app.load_forest_demo(&cc.egui_ctx),
             }
         }
         Ok(app)
@@ -395,7 +531,143 @@ impl ViewerApp {
             up_axis,
             progress,
             state,
+            ground: false,
+            scatter: None,
         });
+    }
+
+    /// Generates a flat ground of `ViewerApp::brush.ground_half` around the
+    /// origin to paint copies on (replacing an earlier one).
+    fn add_ground(&mut self, ctx: &egui::Context) {
+        let half = self.brush.ground_half.clamp(1.0, 20_000.0);
+        // About one splat per 2 m², within what the platform handles well.
+        let most = if cfg!(target_arch = "wasm32") {
+            1_000_000.0
+        } else {
+            4_000_000.0
+        };
+        let n = ((2.0 * half).powi(2) / 2.0).clamp(10_000.0, most) as usize;
+        let side = 2.0 * half;
+        self.start_job(
+            ctx,
+            format!("Ground {side:.0} × {side:.0} m"),
+            UpAxis::PosY,
+            Box::new(move |_| {
+                let cloud = gs_core::synthetic::ground_plane(half, n);
+                Ok(SplatAsset::from_cloud("Ground", &cloud))
+            }),
+        );
+        if let Some(job) = self.loads.last_mut() {
+            job.ground = true;
+        }
+    }
+
+    /// Places the copies of `pending_scatter` once their object is in, and
+    /// the ground if one is on its way.
+    fn apply_pending_scatter(&mut self) {
+        let Some((target, plan)) = self.pending_scatter else {
+            return;
+        };
+        if self.loads.iter().any(|j| j.ground) {
+            return;
+        }
+        let Some(k) = self.objects.iter().position(|o| match target {
+            Some(id) => o.id == id,
+            None => Some(o.id) != self.brush.ground,
+        }) else {
+            return;
+        };
+        self.pending_scatter = None;
+        self.selected = Some(self.objects[k].id);
+        match plan {
+            ScatterPlan::Even(n) => {
+                self.brush.scatter_count = n;
+                self.scatter(k);
+                if !self.view_requested {
+                    self.frame_all();
+                }
+            }
+            ScatterPlan::Forest => {
+                let edge = glam::Vec2::splat(FOREST_GROUND_HALF - 10.0);
+                let y = self.ground_height();
+                let o = &mut self.objects[k];
+                o.placements = forest::scatter_where(
+                    -edge,
+                    edge,
+                    y,
+                    FOREST_COPIES as usize,
+                    &o.brush,
+                    1,
+                    forest::woodland(7),
+                );
+                o.placements_rev += 1;
+                o.landscape_close_up();
+                self.brush.scatter_count = FOREST_COPIES;
+                self.brush.clearings = true;
+                self.credits
+                    .push((self.objects[k].id, FOREST_CREDIT.0, FOREST_CREDIT.1));
+                if !self.view_requested {
+                    let d = FOREST_EYE - FOREST_LOOK;
+                    self.camera.set_pose(Pose {
+                        target: FOREST_LOOK,
+                        distance: d.length(),
+                        yaw: d.x.atan2(d.z),
+                        pitch: (d.y / d.length()).asin(),
+                    });
+                    self.camera.snap();
+                }
+            }
+        }
+    }
+
+    /// The Forest demo: 100,000 copies of a tree in woods with clearings on a
+    /// 2 × 2 km ground, seen from a meadow.
+    fn load_forest_demo(&mut self, ctx: &egui::Context) {
+        self.brush.ground_half = FOREST_GROUND_HALF;
+        self.add_ground(ctx);
+        self.settings.background = FOREST_SKY;
+        #[cfg(not(target_arch = "wasm32"))]
+        match forest_tree_path() {
+            Some(path) => {
+                self.load_file(ctx, path);
+                if let Some(job) = self.loads.last_mut() {
+                    job.name = "Sawara Cypress".into();
+                    job.scatter = Some(ScatterPlan::Forest);
+                }
+            }
+            None => self.message(format!(
+                "Forest demo: the tree ({FOREST_TREE}) is neither in demo/ next to the app \
+                 nor in assets/demo/ (it comes with the repository); open any tree, \
+                 then use Scatter"
+            )),
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.downloading = Some("Downloading the demo tree (20 MB)".into());
+            crate::web::fetch_file(
+                &format!("demo/{FOREST_TREE}"),
+                FOREST_TREE.into(),
+                ctx,
+                &self.incoming.0,
+            );
+        }
+    }
+
+    /// The ground plane arrived: it replaces the previous one, and the
+    /// selection (what the brush paints) stays where it was.
+    fn set_ground(&mut self, id: u64, previous: Option<u64>) {
+        if let Some(old) = self.brush.ground.replace(id)
+            && self.objects.iter().any(|o| o.id == old)
+        {
+            self.objects.retain(|o| o.id != old);
+            self.scene_gen += 1;
+        }
+        if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
+            o.copies.count = 1;
+        }
+        if previous.is_some_and(|p| self.objects.iter().any(|o| o.id == p)) {
+            self.selected = previous;
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -460,8 +732,19 @@ impl ViewerApp {
     fn poll_loads(&mut self, ctx: &egui::Context) {
         #[cfg(target_arch = "wasm32")]
         while let Ok((name, bytes)) = self.incoming.1.try_recv() {
+            // The Forest demo's tree, downloaded from the site.
+            let forest = self.downloading.is_some() && name == FOREST_TREE;
+            if forest {
+                self.downloading = None;
+            }
             match bytes {
-                Ok(bytes) => self.load_bytes(ctx, name, bytes),
+                Ok(bytes) => {
+                    self.load_bytes(ctx, name, bytes);
+                    if forest && let Some(job) = self.loads.last_mut() {
+                        job.name = "Sawara Cypress".into();
+                        job.scatter = Some(ScatterPlan::Forest);
+                    }
+                }
                 Err(e) => self.message(format!("{name}: {e}")),
             }
         }
@@ -479,13 +762,23 @@ impl ViewerApp {
                 Ok(asset) if asset.is_empty() => {
                     self.message(format!("{}: the file contains no splats", job.name))
                 }
-                Ok(asset) => self.add_object(job.name, job.up_axis, asset),
+                Ok(asset) => {
+                    let previous = self.selected;
+                    let id = self.add_object(job.name, job.up_axis, asset);
+                    if job.ground {
+                        self.set_ground(id, previous);
+                    }
+                    if let Some(plan) = job.scatter {
+                        self.pending_scatter = Some((Some(id), plan));
+                    }
+                    self.apply_pending_scatter();
+                }
                 Err(e) => self.message(e),
             }
         }
     }
 
-    fn add_object(&mut self, name: String, up_axis: UpAxis, asset: SplatAsset) {
+    fn add_object(&mut self, name: String, up_axis: UpAxis, asset: SplatAsset) -> u64 {
         if !asset.skipped_levels.is_empty() {
             log::info!(
                 "{name}: loaded detail levels {:?}; finer levels {:?} skipped to stay under {} splats",
@@ -495,11 +788,13 @@ impl ViewerApp {
             );
         }
         let mut object = SceneObject::new(self.next_id, name, Arc::new(asset));
-        object.transform.up_axis = up_axis;
+        object.set_up_axis(up_axis);
+        object.brush = object.default_brush();
         object.copies.count = self.new_object_copies;
         self.next_id += 1;
         let first = self.objects.is_empty();
-        self.selected = Some(object.id);
+        let id = object.id;
+        self.selected = Some(id);
         self.objects.push(object);
         self.scene_gen += 1;
         if first {
@@ -509,6 +804,7 @@ impl ViewerApp {
                 self.set_view(v);
             }
         }
+        id
     }
 
     /// Orbit centre x, y, z, distance, yaw and pitch (degrees).
@@ -643,27 +939,58 @@ impl ViewerApp {
         }
         self.draw_assets = Arc::new(assets);
         self.uploaded_gen = self.scene_gen;
+        self.gpu_instances_gen = None;
         self.sorted = None;
         self.list_stats = LodStats::default();
     }
 
-    /// Every copy of every visible object, in a stable order.
-    fn instances(&self) -> Vec<Instance> {
-        let mut out = Vec::new();
+    /// Rebuilds `instances` (every copy of every visible object, in a
+    /// stable order) if anything they depend on changed.
+    fn refresh_instances(&mut self) {
+        let sig: Vec<ObjectSig> = self
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(k, o)| ObjectSig {
+                id: o.id,
+                asset: self.asset_of_object.get(k).copied().unwrap_or(u32::MAX),
+                visible: o.visible,
+                transform: o.transform,
+                copies: o.copies,
+                crop: o.crop,
+                fine_distance: o.fine_distance,
+                placements: (o.placements_rev, o.placements.len()),
+                ground_anchor: o.ground_anchor,
+            })
+            .collect();
+        if sig == self.instance_sig {
+            return;
+        }
+        let max = self.renderer.max_instances() as usize;
+        let total: usize = self
+            .objects
+            .iter()
+            .filter(|o| o.visible)
+            .map(|o| o.copy_count())
+            .sum();
+        let mut out = Vec::with_capacity(total.min(max));
         for (k, o) in self.objects.iter().enumerate() {
             if !o.visible {
                 continue;
             }
-            let asset = self.asset_of_object.get(k).copied().unwrap_or(u32::MAX);
-            out.extend(o.instance_matrices().map(|model| Instance {
+            let asset = sig[k].asset;
+            let room = max - out.len();
+            out.extend(o.instance_matrices().take(room).map(|model| Instance {
                 asset,
                 model,
                 crop: o.crop,
                 fine_distance: o.fine_distance,
             }));
         }
-        out.truncate(gs_core::lod::MAX_INSTANCES);
-        out
+        self.instances_cut = total > out.len();
+        self.instances = Arc::new(out);
+        self.instances_gen += 1;
+        self.instance_sig = sig;
     }
 
     fn lod_params(&self, sort: bool) -> LodParams {
@@ -706,20 +1033,12 @@ impl ViewerApp {
         self.motion_share_updated = Instant::now();
     }
 
-    fn list_key(&self, frame: &FrameInput, instances: &[Instance], sort: bool) -> ListKey {
+    fn list_key(&self, frame: &FrameInput, sort: bool) -> ListKey {
         ListKey {
             scene_gen: self.scene_gen,
             size: frame.size,
             view: frame.view.to_cols_array(),
-            instances: instances
-                .iter()
-                .map(|i| {
-                    let c = i.crop.map_or([0.0; 6], |c| {
-                        [c.min.x, c.min.y, c.min.z, c.max.x, c.max.y, c.max.z]
-                    });
-                    (i.asset, i.model.to_cols_array(), c, i.fine_distance)
-                })
-                .collect(),
+            instances_gen: self.instances_gen,
             params: self.lod_params(sort),
             stream_gen: self.streamer.as_ref().map_or(0, |s| s.generation()),
         }
@@ -727,9 +1046,9 @@ impl ViewerApp {
 
     fn poll_sort(&mut self) {
         if let Some(out) = self.sorter.poll()
-            && let Some((id, key, epoch)) = self.in_flight.take()
-            && id == out.id
-            && key.scene_gen == self.uploaded_gen
+            && let Some(job) = self.in_flight.take()
+            && job.id == out.id
+            && job.key.scene_gen == self.uploaded_gen
         {
             // Pool blocks freed since the sort started may hold other
             // splats now: such a list is dropped (a new one follows, as
@@ -737,13 +1056,29 @@ impl ViewerApp {
             if self
                 .streamer
                 .as_ref()
-                .is_some_and(|s| s.eviction_epoch() != epoch)
+                .is_some_and(|s| s.eviction_epoch() != job.epoch)
             {
                 return;
+            }
+            // The list refers to its instances by position: they go to the
+            // GPU together, so painting or moving objects never shows a list
+            // with the wrong copies.
+            if self.gpu_instances_gen != Some(job.key.instances_gen) {
+                let inputs: Vec<InstanceInput> = job
+                    .instances
+                    .iter()
+                    .map(|i| InstanceInput {
+                        asset: i.asset,
+                        model: i.model,
+                    })
+                    .collect();
+                self.renderer.set_instances(&inputs);
+                self.gpu_instances_gen = Some(job.key.instances_gen);
             }
             self.renderer.upload_draw_list(&out.list.entries);
             self.gpu_gen += 1;
             self.list_stats = out.list.stats;
+            let key = job.key;
             self.sorted = Some(key);
             self.sort_time = out.elapsed;
             if let Some(s) = &mut self.streamer {
@@ -765,7 +1100,7 @@ impl ViewerApp {
         }
     }
 
-    fn submit_sort(&mut self, key: &ListKey, frame: &FrameInput, instances: &[Instance]) {
+    fn submit_sort(&mut self, key: &ListKey, frame: &FrameInput) {
         let id = self.next_job;
         let (streams, epoch) = match &mut self.streamer {
             Some(s) => (s.views(), s.eviction_epoch()),
@@ -775,13 +1110,18 @@ impl ViewerApp {
             id,
             assets: self.draw_assets.clone(),
             streams,
-            instances: instances.to_vec(),
+            instances: self.instances.clone(),
             view: frame.lod_view(),
             params: key.params,
         };
         if self.sorter.submit(job) {
             self.next_job += 1;
-            self.in_flight = Some((id, key.clone(), epoch));
+            self.in_flight = Some(InFlight {
+                id,
+                key: key.clone(),
+                epoch,
+                instances: self.instances.clone(),
+            });
         }
     }
 
@@ -831,6 +1171,33 @@ impl ViewerApp {
         if motion {
             self.motion.enabled = !self.motion.enabled;
         }
+        let (brush, stop, smaller, larger, undo) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::B),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::OpenBracket) || i.key_pressed(egui::Key::Minus),
+                i.key_pressed(egui::Key::CloseBracket)
+                    || i.key_pressed(egui::Key::Plus)
+                    || i.key_pressed(egui::Key::Equals),
+                i.modifiers.command && i.key_pressed(egui::Key::Z),
+            )
+        });
+        if brush {
+            self.brush.active = !self.brush.active;
+        }
+        if stop {
+            self.brush.active = false;
+        }
+        if (smaller || larger)
+            && self.brush.active
+            && let Some(k) = self.selected_index()
+        {
+            let r = &mut self.objects[k].brush.radius;
+            *r = (*r * if larger { 1.25 } else { 0.8 }).clamp(0.01, 1e5);
+        }
+        if undo {
+            self.undo_placements();
+        }
 
         let dropped: Vec<egui::DroppedFileHandle> = ctx.input(|i| i.raw.dropped_files.clone());
         for f in dropped {
@@ -842,19 +1209,20 @@ impl ViewerApp {
     }
 
     /// Returns true while the user is actively steering the camera.
+    /// `brush_owns_left`: the left button paints (the object brush).
     fn handle_camera_input(
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
         rect: egui::Rect,
+        brush_owns_left: bool,
     ) -> bool {
         let shift = ui.input(|i| i.modifiers.shift);
         let d = response.drag_delta();
         let mut active = false;
-        if response.dragged_by(egui::PointerButton::Primary)
-            || response.dragged_by(egui::PointerButton::Middle)
-        {
-            if shift {
+        let left = response.dragged_by(egui::PointerButton::Primary) && !brush_owns_left;
+        if left || response.dragged_by(egui::PointerButton::Middle) {
+            if shift && left {
                 self.camera.pan(d.x, d.y, rect.height());
             } else {
                 self.camera.orbit(d.x, d.y);
@@ -908,13 +1276,15 @@ impl ViewerApp {
     fn viewport(&mut self, ui: &mut egui::Ui, dt: f32) {
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        let steering = self.handle_camera_input(ui, &response, rect);
+        let painting = self.brush_input(ui, &response, rect);
+        let steering = self.handle_camera_input(ui, &response, rect, painting);
         // Ease the camera towards where the input is taking it.
         let gliding = self.camera.update(dt);
 
         if self.uploaded_gen != self.scene_gen {
             self.upload_scene();
         }
+        self.refresh_instances();
 
         let ppp = ui.ctx().pixels_per_point();
         let size = [
@@ -922,12 +1292,12 @@ impl ViewerApp {
             (rect.height() * ppp).round().max(1.0) as u32,
         ];
         let frame = self.camera.frame_input(size);
-        let instances = self.instances();
 
-        // Motion detection: anything that changes the draw list counts.
-        let probe = self.list_key(&frame, &instances, true);
+        // Motion detection: anything that changes the draw list counts
+        // (painting copies too, so strokes get the lighter, faster lists).
+        let probe = self.list_key(&frame, true);
         let changed = self.last_key.as_ref().is_none_or(|k| {
-            k.view != probe.view || k.instances != probe.instances || k.size != probe.size
+            k.view != probe.view || k.instances_gen != probe.instances_gen || k.size != probe.size
         });
         if steering || gliding || changed {
             self.last_motion = Instant::now();
@@ -945,26 +1315,24 @@ impl ViewerApp {
         // switch while moving) only need the level-of-detail selection.
         let point_mode_now =
             self.settings.mode != DisplayMode::Splats || (self.motion.enabled && moving);
-        let key = self.list_key(&frame, &instances, !point_mode_now);
-        // A list built for other instances must not be drawn with these.
-        if self
-            .sorted
-            .as_ref()
-            .is_some_and(|k| !k.same_instances(&key))
-        {
+        let key = self.list_key(&frame, !point_mode_now);
+        if self.instances.is_empty() && self.gpu_instances_gen != Some(self.instances_gen) {
+            // Nothing visible: nothing to sort either, so clear the screen here.
+            self.renderer.set_instances(&[]);
             self.renderer.upload_draw_list(&[]);
+            self.gpu_instances_gen = Some(self.instances_gen);
             self.gpu_gen += 1;
             self.sorted = None;
             self.list_stats = LodStats::default();
         }
-        let in_flight_matches = self.in_flight.as_ref().is_some_and(|(_, k, _)| *k == key);
+        let in_flight_matches = self.in_flight.as_ref().is_some_and(|j| j.key == key);
         if self.sorted.as_ref() != Some(&key)
             && !in_flight_matches
             && !self.sorter.is_busy()
-            && !instances.is_empty()
+            && !self.instances.is_empty()
             && self.scene_info.is_some()
         {
-            self.submit_sort(&key, &frame, &instances);
+            self.submit_sort(&key, &frame);
         }
         let current = self.sorted.as_ref() == Some(&key);
         // Streamed detail arriving does not count as the view being stale.
@@ -979,28 +1347,18 @@ impl ViewerApp {
             self.settings.mode
         };
         let settings = self.effective_settings(mode);
-        let gpu_instances: Vec<InstanceInput> = instances
-            .iter()
-            .map(|i| InstanceInput {
-                asset: i.asset,
-                model: i.model,
-            })
-            .collect();
         // Draw the splats only when something changed; otherwise the last
-        // image is shown again (hovering the panel costs nothing).
+        // image is shown again (hovering the panel costs nothing). The
+        // instances change only together with the list (`poll_sort`).
         let render_key = RenderKey {
             view: frame.view.to_cols_array(),
             proj: frame.proj.to_cols_array(),
             size: frame.size,
             settings: settings.clone(),
-            instances: gpu_instances
-                .iter()
-                .map(|i| (i.asset, i.model.to_cols_array()))
-                .collect(),
             gpu_gen: self.gpu_gen,
         };
         if self.continuous || self.last_render.as_ref() != Some(&render_key) {
-            let stats = self.renderer.render(&frame, &settings, &gpu_instances);
+            let stats = self.renderer.render_frame(&frame, &settings);
             self.shown_mode = mode;
             self.drawn = stats.instances;
             self.last_render = Some(render_key);
@@ -1017,9 +1375,9 @@ impl ViewerApp {
                 },
             ));
         }
-        self.viewport_overlays(ui, rect, mode);
+        self.viewport_overlays(ui, rect, mode, &frame);
 
-        let waiting_for_list = !current && !instances.is_empty();
+        let waiting_for_list = !current && !self.instances.is_empty();
         if moving
             || waiting_for_list
             || self.sorter.is_busy()
@@ -1031,7 +1389,13 @@ impl ViewerApp {
         }
     }
 
-    fn viewport_overlays(&self, ui: &egui::Ui, rect: egui::Rect, mode: DisplayMode) {
+    fn viewport_overlays(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        mode: DisplayMode,
+        frame: &FrameInput,
+    ) {
         let painter = ui.painter_at(rect);
         let text_color = egui::Color32::from_gray(200);
         if self.objects.is_empty() && self.loads.is_empty() {
@@ -1063,6 +1427,270 @@ impl ViewerApp {
                 text_color,
             );
         }
+        if self.brush.active {
+            self.brush_overlay(&painter, rect, frame);
+        }
+    }
+
+    /// The brush circle on the ground, and what the mouse does now.
+    fn brush_overlay(&self, painter: &egui::Painter, rect: egui::Rect, frame: &FrameInput) {
+        let target = self.selected_index().map(|k| &self.objects[k]);
+        let hint = match target {
+            Some(o) => format!(
+                "Brush: {} · {} copies · drag: paint · Shift + drag: erase · [ ] or - +: size · \
+                 Alt + drag: orbit · Ctrl+Z: undo · B: done",
+                o.name,
+                fmt_count(o.placements.len())
+            ),
+            None => "Brush: pick the object to paint in the panel".to_string(),
+        };
+        let bottom_left = rect.left_bottom() + egui::vec2(10.0, -10.0);
+        let galley = painter.layout_no_wrap(
+            hint,
+            egui::FontId::proportional(14.0),
+            egui::Color32::from_gray(230),
+        );
+        let text_rect = egui::Align2::LEFT_BOTTOM.anchor_size(bottom_left, galley.size());
+        painter.rect_filled(
+            text_rect.expand(4.0),
+            4.0,
+            egui::Color32::from_black_alpha(150),
+        );
+        painter.galley(text_rect.min, galley, egui::Color32::WHITE);
+
+        let (Some(o), Some(centre)) = (target, self.brush.hover) else {
+            return;
+        };
+        let colour = if self.brush.erasing {
+            egui::Color32::from_rgb(255, 110, 90)
+        } else {
+            egui::Color32::from_rgb(140, 235, 120)
+        };
+        let view_proj = frame.proj * frame.view;
+        let to_screen = |p: Vec3| {
+            let c = view_proj * p.extend(1.0);
+            (c.w > 1e-6).then(|| {
+                egui::pos2(
+                    rect.left() + (c.x / c.w * 0.5 + 0.5) * rect.width(),
+                    rect.top() + (0.5 - c.y / c.w * 0.5) * rect.height(),
+                )
+            })
+        };
+        let r = o.brush.radius;
+        let ring: Vec<Option<egui::Pos2>> = (0..=72)
+            .map(|i| {
+                let a = i as f32 / 72.0 * std::f32::consts::TAU;
+                to_screen(centre + Vec3::new(r * a.cos(), 0.0, r * a.sin()))
+            })
+            .collect();
+        let stroke = egui::Stroke::new(2.0, colour);
+        let shadow = egui::Stroke::new(4.0, egui::Color32::from_black_alpha(120));
+        for s in [shadow, stroke] {
+            for w in ring.windows(2) {
+                if let (Some(a), Some(b)) = (w[0], w[1]) {
+                    painter.line_segment([a, b], s);
+                }
+            }
+        }
+        if let Some(p) = to_screen(centre) {
+            painter.circle_filled(p, 3.0, colour);
+        }
+    }
+
+    // --------------------------------------------------------------- brush --
+
+    /// Index of the selected object: the one the brush paints.
+    fn selected_index(&self) -> Option<usize> {
+        self.objects
+            .iter()
+            .position(|o| Some(o.id) == self.selected)
+    }
+
+    /// Height of the ground the brush paints on: the ground plane's, else 0.
+    fn ground_height(&self) -> f32 {
+        self.brush
+            .ground
+            .and_then(|id| self.objects.iter().find(|o| o.id == id))
+            .map_or(0.0, |g| g.transform.translation.y)
+    }
+
+    /// Where the ray through `pos` (in the view) meets the level ground at `height`.
+    fn ground_hit(&self, pos: egui::Pos2, rect: egui::Rect, height: f32) -> Option<Vec3> {
+        let x = (pos.x - rect.left()) / rect.width().max(1.0) * 2.0 - 1.0;
+        let y = 1.0 - (pos.y - rect.top()) / rect.height().max(1.0) * 2.0;
+        let t = (self.camera.fov_y_deg.to_radians() * 0.5).tan();
+        let aspect = rect.width() / rect.height().max(1.0);
+        let dir =
+            self.camera
+                .view()
+                .inverse()
+                .transform_vector3(Vec3::new(x * t * aspect, y * t, -1.0));
+        let eye = self.camera.eye();
+        let s = (height - eye.y) / dir.y;
+        (s > 0.0 && s.is_finite()).then(|| eye + dir * s)
+    }
+
+    /// The object brush: left drag paints copies of the selected object on
+    /// the ground, Shift + left drag erases them, Alt + drag still orbits.
+    /// Returns true while it owns the left button.
+    fn brush_input(&mut self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) -> bool {
+        self.brush.hover = None;
+        let Some(k) = self.selected_index().filter(|_| self.brush.active) else {
+            return false;
+        };
+        let (alt, shift, pressed, down) = ui.input(|i| {
+            (
+                i.modifiers.alt,
+                i.modifiers.shift,
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+            )
+        });
+        if alt {
+            return false;
+        }
+        let pointer = response.hover_pos().or(response.interact_pointer_pos());
+        let height = self.ground_height();
+        self.brush.hover = pointer.and_then(|p| self.ground_hit(p, rect, height));
+        let held = down && response.is_pointer_button_down_on();
+        if !held {
+            // A stroke that changed nothing leaves no undo step.
+            if let Some((id, rev)) = self.brush.stroke.take()
+                && self.objects[k].id == id
+                && self.objects[k].placements_rev == rev
+            {
+                self.brush.undo.pop();
+            }
+            // The circle shows what a stroke would do.
+            self.brush.erasing = shift;
+            self.brush.last_dab = None;
+            return true;
+        }
+        if pressed || self.brush.stroke.is_none() {
+            self.push_undo(k);
+            let o = &self.objects[k];
+            self.brush.stroke = Some((o.id, o.placements_rev));
+            self.brush.erasing = shift;
+            self.brush.last_dab = None;
+        }
+        // Keep filling the circle while the button is held still.
+        ui.ctx().request_repaint();
+        let Some(centre) = self.brush.hover else {
+            return true;
+        };
+        let mut room = (self.renderer.max_instances() as usize)
+            .saturating_sub(self.instances.len().max(self.objects[k].placements.len()));
+        let o = &mut self.objects[k];
+        let brush = o.brush;
+        // Dabs half a radius apart along the way since the last frame, so a
+        // quick stroke leaves no gaps, whatever the frame rate.
+        let from = self.brush.last_dab.unwrap_or(centre);
+        let step = (brush.radius * 0.5).max(1e-3);
+        let n = ((centre - from).length() / step).ceil().clamp(1.0, 64.0) as usize;
+        let dabs = (1..=n).map(|i| from.lerp(centre, i as f32 / n as f32));
+        self.brush.last_dab = Some(centre);
+        if self.brush.erasing {
+            let mut removed = 0;
+            for p in dabs {
+                removed += forest::erase(&mut o.placements, p, brush.radius);
+            }
+            if removed > 0 {
+                o.placements_rev += 1;
+            }
+            return true;
+        }
+        // Neighbour lookup for the spacing, rebuilt if the copies changed
+        // some other way (erase, scatter, undo).
+        let fresh = matches!(&self.brush.grid, Some((id, rev, cell, _))
+            if *id == o.id && *rev == o.placements_rev && *cell == brush.spacing);
+        if !fresh {
+            let grid = Grid::new(&o.placements, brush.spacing);
+            self.brush.grid = Some((o.id, o.placements_rev, brush.spacing, grid));
+        }
+        let Some((_, rev, _, grid)) = &mut self.brush.grid else {
+            return true;
+        };
+        let mut added = 0;
+        for p in dabs {
+            let attempts = forest::paint_attempts(&brush).min(room);
+            let n = forest::paint(
+                &mut o.placements,
+                grid,
+                p,
+                &brush,
+                attempts,
+                &mut self.brush.rng,
+            );
+            room -= n;
+            added += n;
+        }
+        if added > 0 {
+            if added == o.placements.len() {
+                // The first copies.
+                o.landscape_close_up();
+            }
+            o.placements_rev += 1;
+            *rev = o.placements_rev;
+        }
+        true
+    }
+
+    /// Remembers object `k`'s copies for Ctrl+Z.
+    fn push_undo(&mut self, k: usize) {
+        let o = &self.objects[k];
+        self.brush.undo.push((o.id, o.placements.clone()));
+        if self.brush.undo.len() > UNDO_STEPS {
+            self.brush.undo.remove(0);
+        }
+    }
+
+    fn undo_placements(&mut self) {
+        while let Some((id, placements)) = self.brush.undo.pop() {
+            if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
+                o.placements = placements;
+                o.placements_rev += 1;
+                return;
+            }
+        }
+    }
+
+    /// Replaces object `k`'s copies with `brush.scatter_count` spread over
+    /// the ground plane (or, without one, a square that fits them at the
+    /// brush spacing).
+    fn scatter(&mut self, k: usize) {
+        let count = (self.brush.scatter_count as usize).min(self.renderer.max_instances() as usize);
+        let ground = self
+            .brush
+            .ground
+            .and_then(|id| self.objects.iter().find(|o| o.id == id))
+            .map(|g| g.world_bounds())
+            .filter(|b| b.is_valid());
+        let (min, max) = match ground {
+            Some(b) => {
+                let inset = b.size() * 0.005;
+                (
+                    glam::Vec2::new(b.min.x + inset.x, b.min.z + inset.z),
+                    glam::Vec2::new(b.max.x - inset.x, b.max.z - inset.z),
+                )
+            }
+            None => {
+                let half = (count.max(1) as f32).sqrt() * self.objects[k].brush.spacing * 0.5;
+                (glam::Vec2::splat(-half), glam::Vec2::splat(half))
+            }
+        };
+        let y = self.ground_height();
+        self.push_undo(k);
+        self.brush.seed += 1;
+        let seed = self.brush.seed;
+        let o = &mut self.objects[k];
+        o.placements = if self.brush.clearings {
+            let woods = forest::woodland(seed as u32);
+            forest::scatter_where(min, max, y, count, &o.brush, seed, woods)
+        } else {
+            forest::scatter(min, max, y, count, &o.brush, seed)
+        };
+        o.placements_rev += 1;
+        o.landscape_close_up();
     }
 
     // ---------------------------------------------------------------- panel --
@@ -1089,7 +1717,24 @@ impl ViewerApp {
             {
                 self.load_terrain(&ctx, 1_000_000);
             }
+            if ui
+                .button("Forest")
+                .on_hover_text(
+                    "100,000 Sawara cypresses in woods with clearings on a 2 × 2 km \
+                     ground, painted with the object brush. Tree by Casey Tree \
+                     Specialists (CC BY 4.0).",
+                )
+                .clicked()
+            {
+                self.load_forest_demo(&ctx);
+            }
         });
+        if let Some(d) = &self.downloading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(d);
+            });
+        }
         for job in &self.loads {
             let p = job.progress.load(Ordering::Relaxed) as f32 / 1000.0;
             ui.add(egui::ProgressBar::new(p).text(format!("Loading {}", job.name)));
@@ -1108,6 +1753,9 @@ impl ViewerApp {
         egui::CollapsingHeader::new("Scene")
             .default_open(true)
             .show(ui, |ui| self.scene_section(ui));
+        egui::CollapsingHeader::new("Object brush")
+            .default_open(true)
+            .show(ui, |ui| self.brush_section(ui));
         egui::CollapsingHeader::new("Display")
             .default_open(true)
             .show(ui, |ui| self.display_section(ui));
@@ -1135,7 +1783,11 @@ impl ViewerApp {
                      Wheel / pinch: zoom\n\
                      W A S D + Q E: fly (Shift = faster)\n\
                      F: frame all   1 2 3: display mode\n\
-                     M: point cloud while moving   Ctrl+O: open",
+                     M: point cloud while moving   Ctrl+O: open\n\
+                     B: object brush on / off (Esc: off)\n\
+                     \u{2003}left drag: paint   Shift + drag: erase\n\
+                     \u{2003}[ ] or - +: brush size   Alt + drag: orbit\n\
+                     Ctrl+Z: undo painting",
                 );
             });
     }
@@ -1155,8 +1807,8 @@ impl ViewerApp {
                     .on_hover_text(format!(
                         "{} splats × {} cop{}",
                         fmt_count(o.asset.len()),
-                        o.copies.count,
-                        if o.copies.count == 1 { "y" } else { "ies" }
+                        fmt_count(o.copy_count()),
+                        if o.copy_count() == 1 { "y" } else { "ies" }
                     ))
                     .clicked()
                 {
@@ -1178,6 +1830,7 @@ impl ViewerApp {
 
         let radius = self.camera.scene_radius.max(1e-3);
         let mut frame_this = None;
+        let mut clear_placements = false;
         if let Some(o) = self
             .objects
             .iter_mut()
@@ -1194,6 +1847,9 @@ impl ViewerApp {
                 fmt_count(o.asset.len()),
                 o.asset.sh_degree
             ));
+            for (_, text, url) in self.credits.iter().filter(|c| c.0 == o.id) {
+                ui.hyperlink_to(*text, *url);
+            }
             if o.asset.level_count() > 1 || !o.asset.skipped_levels.is_empty() {
                 let sizes: Vec<String> = o
                     .asset
@@ -1243,23 +1899,40 @@ impl ViewerApp {
                     fmt_short(stream.total_splats() as usize)
                 ));
             }
-            ui.horizontal(|ui| {
-                ui.label("Copies");
-                ui.add(
-                    egui::DragValue::new(&mut o.copies.count)
-                        .range(1..=10_000)
-                        .speed(1.0),
-                )
-                .on_hover_text(
-                    "Instances of this object on a grid. They share the splat data; \
-                     the level of detail and the splat budget keep the frame cost bounded.",
-                );
-                for n in [1, 100, 500] {
-                    if ui.small_button(n.to_string()).clicked() {
-                        o.copies.count = n;
+            if !o.placements.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Copies: {} placed with the brush",
+                        fmt_count(o.placements.len())
+                    ));
+                    if ui
+                        .small_button("Clear")
+                        .on_hover_text("Back to the grid of copies (Ctrl+Z brings them back)")
+                        .clicked()
+                    {
+                        clear_placements = true;
                     }
-                }
-            });
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Copies");
+                    ui.add(
+                        egui::DragValue::new(&mut o.copies.count)
+                            .range(1..=10_000)
+                            .speed(1.0),
+                    )
+                    .on_hover_text(
+                        "Instances of this object on a grid. They share the splat data; \
+                         the level of detail and the splat budget keep the frame cost \
+                         bounded. The object brush places copies by hand instead.",
+                    );
+                    for n in [1, 100, 500] {
+                        if ui.small_button(n.to_string()).clicked() {
+                            o.copies.count = n;
+                        }
+                    }
+                });
+            }
             let mut crop_on = o.crop.is_some();
             if ui
                 .checkbox(&mut crop_on, "Crop to the main area")
@@ -1282,22 +1955,25 @@ impl ViewerApp {
                     });
                 }
             }
-            ui.horizontal(|ui| {
-                let mut auto = o.copies.spacing <= 0.0;
-                if ui.checkbox(&mut auto, "Auto spacing").changed() {
-                    o.copies.spacing = if auto { 0.0 } else { o.copy_spacing() };
-                }
-                if !auto {
-                    ui.add(
-                        egui::DragValue::new(&mut o.copies.spacing)
-                            .speed(radius as f64 * 0.005)
-                            .range(1e-3..=1e7)
-                            .suffix(" m"),
-                    );
-                } else {
-                    ui.weak(format!("{:.1} m", o.copy_spacing()));
-                }
-            });
+            if o.placements.is_empty() {
+                ui.horizontal(|ui| {
+                    let mut auto = o.copies.spacing <= 0.0;
+                    if ui.checkbox(&mut auto, "Auto spacing").changed() {
+                        o.copies.spacing = if auto { 0.0 } else { o.copy_spacing() };
+                    }
+                    if !auto {
+                        ui.add(
+                            egui::DragValue::new(&mut o.copies.spacing)
+                                .speed(radius as f64 * 0.005)
+                                .range(1e-3..=1e7)
+                                .suffix(" m"),
+                        );
+                    } else {
+                        ui.weak(format!("{:.1} m", o.copy_spacing()));
+                    }
+                });
+            }
+            let up_before = o.transform.up_axis;
             let t = &mut o.transform;
             egui::ComboBox::from_label("Up axis")
                 .selected_text(t.up_axis.label())
@@ -1357,12 +2033,197 @@ impl ViewerApp {
                     .on_hover_text("Frame this object and all its copies")
                     .clicked();
             });
+            if o.transform.up_axis != up_before {
+                // A new up axis stands the object on another side.
+                o.update_ground_anchor();
+            }
             if frame_clicked {
                 frame_this = Some(o.world_bounds());
             }
         }
         if let Some(b) = frame_this {
             self.camera.frame_bounds(&b);
+        }
+        if clear_placements && let Some(k) = self.selected_index() {
+            self.push_undo(k);
+            let o = &mut self.objects[k];
+            o.placements.clear();
+            o.placements_rev += 1;
+        }
+    }
+
+    fn brush_section(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let has_ground = self
+            .brush
+            .ground
+            .is_some_and(|id| self.objects.iter().any(|o| o.id == id));
+        ui.horizontal(|ui| {
+            let label = if has_ground {
+                "Replace ground"
+            } else {
+                "Add ground plane"
+            };
+            if ui
+                .button(label)
+                .on_hover_text("A flat meadow around the origin to paint copies on")
+                .clicked()
+            {
+                self.add_ground(&ctx);
+            }
+            ui.add(
+                egui::DragValue::new(&mut self.brush.ground_half)
+                    .range(10.0..=20_000.0)
+                    .speed(5.0)
+                    .prefix("± ")
+                    .suffix(" m"),
+            )
+            .on_hover_text("Half its side: ± 1000 m makes 2 × 2 km");
+        });
+        let choices: Vec<(u64, String)> = self
+            .objects
+            .iter()
+            .filter(|o| Some(o.id) != self.brush.ground)
+            .map(|o| (o.id, o.name.clone()))
+            .collect();
+        if choices.is_empty() {
+            ui.weak("Load an object to paint with: a tree, bush, rock, house…");
+            return;
+        }
+        let current = self
+            .selected_index()
+            .map_or("(pick one)".to_string(), |k| self.objects[k].name.clone());
+        ui.horizontal(|ui| {
+            ui.label("Paint");
+            egui::ComboBox::from_id_salt("brush object")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (id, name) in &choices {
+                        ui.selectable_value(&mut self.selected, Some(*id), name);
+                    }
+                });
+            ui.toggle_value(&mut self.brush.active, "Brush (B)")
+                .on_hover_text(
+                    "Left drag paints copies of this object on the ground, Shift + drag \
+                     erases them. Alt + drag or the middle button orbits.",
+                );
+        });
+        let Some(k) = self.selected_index() else {
+            return;
+        };
+        let max = self.renderer.max_instances();
+        let ground_area = self
+            .brush
+            .ground
+            .and_then(|id| self.objects.iter().find(|o| o.id == id))
+            .map(|g| g.world_bounds())
+            .filter(|b| b.is_valid())
+            .map(|b| b.size().x * b.size().z);
+        let o = &mut self.objects[k];
+        let defaults = o.default_brush();
+        let b = &mut o.brush;
+        ui.add(
+            egui::Slider::new(&mut b.radius, 0.1..=1000.0)
+                .logarithmic(true)
+                .text("Radius (m)"),
+        );
+        ui.add(
+            egui::Slider::new(&mut b.spacing, 0.05..=500.0)
+                .logarithmic(true)
+                .text("Spacing (m)"),
+        )
+        .on_hover_text("Smallest distance between two painted copies");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut b.random_turn, "Random turn")
+                .on_hover_text(
+                    "Turn each copy at random about the up axis (off for buildings that \
+                 should line up)",
+                );
+            ui.label("Size");
+            ui.add(
+                egui::DragValue::new(&mut b.scale[0])
+                    .range(0.05..=20.0)
+                    .speed(0.01),
+            );
+            ui.label("to");
+            ui.add(
+                egui::DragValue::new(&mut b.scale[1])
+                    .range(0.05..=20.0)
+                    .speed(0.01),
+            );
+        });
+        if ui
+            .small_button("Fit brush to object")
+            .on_hover_text("Spacing and radius from this object's size, sizes back to default")
+            .clicked()
+        {
+            *b = defaults;
+        }
+        ui.separator();
+        let mut scatter = false;
+        ui.horizontal(|ui| {
+            scatter = ui
+                .button("Scatter")
+                .on_hover_text(
+                    "Replace this object's copies with this many, spread evenly over the \
+                     ground plane (Ctrl+Z undoes)",
+                )
+                .clicked();
+            ui.add(
+                egui::DragValue::new(&mut self.brush.scatter_count)
+                    .range(1..=max)
+                    .speed(100.0),
+            );
+            for (n, label) in [(1_000, "1k"), (10_000, "10k"), (100_000, "100k")] {
+                if ui.small_button(label).clicked() {
+                    self.brush.scatter_count = n;
+                }
+            }
+        });
+        ui.checkbox(&mut self.brush.clearings, "Woods with clearings")
+            .on_hover_text(
+                "Leave meadows and glades, and thin the copies out towards their \
+                 edges, instead of covering the ground evenly",
+            );
+        if let Some(area) = ground_area {
+            let apart = (area / self.brush.scatter_count.max(1) as f32).sqrt();
+            let what = if self.brush.clearings {
+                "closer in the woods"
+            } else {
+                "over the ground"
+            };
+            ui.weak(format!("about {apart:.1} m apart on average, {what}"));
+        }
+        let mut clear = false;
+        let mut undo = false;
+        ui.horizontal(|ui| {
+            clear = ui
+                .add_enabled(!o.placements.is_empty(), egui::Button::new("Clear copies"))
+                .clicked();
+            undo = ui
+                .add_enabled(
+                    !self.brush.undo.is_empty(),
+                    egui::Button::new("Undo (Ctrl+Z)"),
+                )
+                .clicked();
+        });
+        ui.weak(format!(
+            "{} painted cop{} of {}",
+            fmt_count(o.placements.len()),
+            if o.placements.len() == 1 { "y" } else { "ies" },
+            o.name
+        ));
+        if scatter {
+            self.scatter(k);
+        }
+        if clear {
+            self.push_undo(k);
+            let o = &mut self.objects[k];
+            o.placements.clear();
+            o.placements_rev += 1;
+        }
+        if undo {
+            self.undo_placements();
         }
     }
 
@@ -1640,18 +2501,27 @@ impl ViewerApp {
         }
         ui.checkbox(&mut self.continuous, "Redraw continuously (benchmark)");
         if let Some(info) = self.scene_info {
-            let copies: u32 = self
+            let copies: usize = self
                 .objects
                 .iter()
                 .filter(|o| o.visible)
-                .map(|o| o.copies.count)
+                .map(|o| o.copy_count())
                 .sum();
             ui.label(format!(
                 "Scene: {} objects · {} copies · {} splats stored",
                 self.objects.len(),
-                copies,
+                fmt_count(copies),
                 fmt_count(info.splats as usize)
             ));
+            if self.instances_cut {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "Only the first {} copies are drawn (GPU limit)",
+                        fmt_count(self.instances.len())
+                    ),
+                );
+            }
             ui.label(format!(
                 "GPU memory: {:.0} MB · SH degree {}",
                 info.gpu_bytes as f64 / 1_048_576.0,
@@ -1764,6 +2634,26 @@ impl eframe::App for ViewerApp {
             });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui, dt.min(0.1)));
     }
+}
+
+/// Where the Forest demo's tree is: `demo/` next to the app (release
+/// downloads), or `assets/demo/` in the repository.
+#[cfg(not(target_arch = "wasm32"))]
+fn forest_tree_path() -> Option<PathBuf> {
+    let mut places = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        places.push(dir.join("demo").join(FOREST_TREE));
+    }
+    places.push(Path::new("assets").join("demo").join(FOREST_TREE));
+    places.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/demo")
+            .join(FOREST_TREE),
+    );
+    places.into_iter().find(|p| p.is_file())
 }
 
 /// 1.5M, 250k, 999.
