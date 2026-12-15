@@ -10,3 +10,4 @@ repository.workspace = true
 glam.workspace = true
 thiserror.workspace = true
 log.workspace = true
+web-time.workspace = true

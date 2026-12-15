@@ -1,11 +1,13 @@
 //! Helpers for rendering without a window (tests, the `snapshot` example,
-//! batch tools).
+//! batch tools), plus the device limits and camera helpers the viewer shares.
+//! Creating a headless device blocks, so that part is native-only.
 
 use glam::{Mat4, Vec3};
 
 use crate::FrameInput;
 
 /// A device + queue with no window attached.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Headless {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -35,6 +37,7 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
 
 /// Creates a headless device on a native backend (Vulkan / Metal / DX12).
 /// `WGPU_BACKEND` overrides the choice. Returns `None` if no adapter exists.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn create_device() -> Option<Headless> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     if std::env::var_os("WGPU_BACKEND").is_none() {

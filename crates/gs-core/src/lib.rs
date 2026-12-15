@@ -35,6 +35,27 @@ pub enum LoadError {
     Malformed(String),
 }
 
+/// Parses a file that is already in memory (e.g. picked or dropped in a
+/// browser), picking the format from `file_name`'s extension.
+pub fn load_bytes(
+    file_name: &str,
+    bytes: &[u8],
+    progress: &dyn Fn(f32),
+) -> Result<SplatCloud, LoadError> {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "ply" => ply::read_ply(bytes, progress),
+        "splat" => splat_file::parse_splat(bytes, progress),
+        other => Err(LoadError::Unsupported(format!(
+            "'.{other}' files are not supported yet (use .ply or .splat)"
+        ))),
+    }
+}
+
 /// Loads any supported file, picking the format from the extension.
 ///
 /// `progress` is called with values in `0.0..=1.0` while the file is read.

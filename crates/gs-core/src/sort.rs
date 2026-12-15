@@ -7,12 +7,14 @@
 //! get fine depth resolution while kilometres of background still fit in
 //! 65,536 buckets (about 0.03 % relative depth per bucket on large scenes).
 //!
-//! [`SortWorker`] runs the sort on a background thread so the UI never waits.
+//! [`SortWorker`] runs the sort on a background thread so the UI never waits
+//! (in the browser, where there are no threads, it sorts inline).
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+
+// `std::time::Instant` panics on wasm32-unknown-unknown; web-time re-exports
+// the std types on native targets and uses `performance.now()` in browsers.
+use web_time::{Duration, Instant};
 
 use crate::cloud::SplatCloud;
 
@@ -194,92 +196,174 @@ pub struct SortOutput {
     pub elapsed: Duration,
 }
 
-/// Sorts on a background thread. Only one job is in flight at a time; if
-/// several requests queue up, the worker skips straight to the newest.
+/// Runs one job and times it.
+fn run_job(sorter: &mut DepthSorter, job: SortJob) -> SortOutput {
+    let start = Instant::now();
+    let mut indices = Vec::new();
+    sorter.sort(&job.scene, &job.objects, &job.params, &mut indices);
+    SortOutput {
+        id: job.id,
+        indices,
+        elapsed: start.elapsed(),
+    }
+}
+
+/// Sorts without blocking the caller where the platform allows it.
+///
+/// On native targets the sort runs on a background thread. Only one job is in
+/// flight at a time; if several requests queue up, the worker skips straight
+/// to the newest. In the browser (wasm32, no threads) `submit` sorts right
+/// away and `poll` hands the result over, so the API is the same everywhere;
+/// there the worker also rests after each sort for as long as the sort took,
+/// so that sorting takes at most about half of the main thread while the
+/// camera moves.
 pub struct SortWorker {
-    jobs: Option<Sender<SortJob>>,
-    results: Receiver<SortOutput>,
+    backend: Backend,
     in_flight: bool,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl SortWorker {
-    /// `notify` is called from the worker thread after each finished sort
-    /// (e.g. to wake the UI).
+    /// `notify` is called after each finished sort (e.g. to wake the UI). On
+    /// native targets it runs on the worker thread.
     pub fn spawn(notify: impl Fn() + Send + 'static) -> Self {
-        let (job_tx, job_rx) = mpsc::channel::<SortJob>();
-        let (out_tx, out_rx) = mpsc::channel::<SortOutput>();
-        let thread = std::thread::Builder::new()
-            .name("splat-sort".into())
-            .spawn(move || {
-                let mut sorter = DepthSorter::default();
-                while let Ok(mut job) = job_rx.recv() {
-                    loop {
-                        match job_rx.try_recv() {
-                            Ok(newer) => job = newer,
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => return,
-                        }
-                    }
-                    let start = Instant::now();
-                    let mut indices = Vec::new();
-                    sorter.sort(&job.scene, &job.objects, &job.params, &mut indices);
-                    let out = SortOutput {
-                        id: job.id,
-                        indices,
-                        elapsed: start.elapsed(),
-                    };
-                    if out_tx.send(out).is_err() {
-                        return;
-                    }
-                    notify();
-                }
-            })
-            .expect("failed to start the sort thread");
         Self {
-            jobs: Some(job_tx),
-            results: out_rx,
+            backend: Backend::spawn(notify),
             in_flight: false,
-            thread: Some(thread),
         }
     }
 
+    /// True while a sort runs (in the browser: or while the worker rests).
     pub fn is_busy(&self) -> bool {
-        self.in_flight
+        self.in_flight || self.backend.resting()
     }
 
-    /// Starts a sort. Returns `false` (and drops the job) while another sort
-    /// is still running.
+    /// Starts a sort. Returns `false` (and drops the job) while the worker is
+    /// busy.
     pub fn submit(&mut self, job: SortJob) -> bool {
-        if self.in_flight {
+        if self.is_busy() {
             return false;
         }
-        if let Some(tx) = &self.jobs
-            && tx.send(job).is_ok()
-        {
-            self.in_flight = true;
-            return true;
-        }
-        false
+        self.in_flight = self.backend.submit(job);
+        self.in_flight
     }
 
     /// Returns the finished sort, if any.
     pub fn poll(&mut self) -> Option<SortOutput> {
-        match self.results.try_recv() {
-            Ok(out) => {
-                self.in_flight = false;
-                Some(out)
+        let out = self.backend.poll();
+        if out.is_some() {
+            self.in_flight = false;
+        }
+        out
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+use native::Backend;
+#[cfg(target_arch = "wasm32")]
+use web::Backend;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+    use std::thread::JoinHandle;
+
+    use super::{DepthSorter, SortJob, SortOutput, run_job};
+
+    pub(super) struct Backend {
+        jobs: Option<Sender<SortJob>>,
+        results: Receiver<SortOutput>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Backend {
+        pub(super) fn spawn(notify: impl Fn() + Send + 'static) -> Self {
+            let (job_tx, job_rx) = mpsc::channel::<SortJob>();
+            let (out_tx, out_rx) = mpsc::channel::<SortOutput>();
+            let thread = std::thread::Builder::new()
+                .name("splat-sort".into())
+                .spawn(move || {
+                    let mut sorter = DepthSorter::default();
+                    while let Ok(mut job) = job_rx.recv() {
+                        loop {
+                            match job_rx.try_recv() {
+                                Ok(newer) => job = newer,
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => return,
+                            }
+                        }
+                        if out_tx.send(run_job(&mut sorter, job)).is_err() {
+                            return;
+                        }
+                        notify();
+                    }
+                })
+                .expect("failed to start the sort thread");
+            Self {
+                jobs: Some(job_tx),
+                results: out_rx,
+                thread: Some(thread),
             }
-            Err(_) => None,
+        }
+
+        pub(super) fn submit(&mut self, job: SortJob) -> bool {
+            self.jobs.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+        }
+
+        pub(super) fn resting(&self) -> bool {
+            false
+        }
+
+        pub(super) fn poll(&mut self) -> Option<SortOutput> {
+            self.results.try_recv().ok()
+        }
+    }
+
+    impl Drop for Backend {
+        fn drop(&mut self) {
+            self.jobs.take(); // closes the channel; the thread exits
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
         }
     }
 }
 
-impl Drop for SortWorker {
-    fn drop(&mut self) {
-        self.jobs.take(); // closes the channel; the thread exits
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use super::{DepthSorter, Instant, SortJob, SortOutput, run_job};
+
+    pub(super) struct Backend {
+        sorter: DepthSorter,
+        ready: Option<SortOutput>,
+        rest_until: Option<Instant>,
+        notify: Box<dyn Fn()>,
+    }
+
+    impl Backend {
+        pub(super) fn spawn(notify: impl Fn() + Send + 'static) -> Self {
+            Self {
+                sorter: DepthSorter::default(),
+                ready: None,
+                rest_until: None,
+                notify: Box::new(notify),
+            }
+        }
+
+        pub(super) fn submit(&mut self, job: SortJob) -> bool {
+            let out = run_job(&mut self.sorter, job);
+            self.rest_until = Some(Instant::now() + out.elapsed);
+            self.ready = Some(out);
+            // The result is picked up by the next `poll`; ask for that frame.
+            (self.notify)();
+            true
+        }
+
+        pub(super) fn resting(&self) -> bool {
+            self.rest_until.is_some_and(|t| Instant::now() < t)
+        }
+
+        pub(super) fn poll(&mut self) -> Option<SortOutput> {
+            self.ready.take()
         }
     }
 }

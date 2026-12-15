@@ -1,0 +1,60 @@
+# Builds the browser version of the viewer (WebAssembly + WebGPU) and
+# publishes it with GitHub Pages: https://<owner>.github.io/<repo>/
+#
+# One-time setup: Settings → Pages → Build and deployment → Source:
+# "GitHub Actions". Pull requests only build the site (to catch errors);
+# pushes to main also deploy it.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build the web viewer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint the browser-only code
+        run: cargo clippy --target wasm32-unknown-unknown -p gs-viewer -- -D warnings
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - name: Build with Trunk
+        working-directory: crates/gs-viewer
+        run: trunk build --release --public-url "/${{ github.event.repository.name }}/"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: crates/gs-viewer/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
