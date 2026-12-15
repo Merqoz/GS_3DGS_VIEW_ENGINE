@@ -197,6 +197,21 @@ impl Drop for FilePicker {
     }
 }
 
+/// The page runs on a touch screen.
+pub fn touch_screen() -> bool {
+    web_sys::window().is_some_and(|w| w.navigator().max_touch_points() > 0)
+}
+
+/// A phone: a touch screen whose short side is under 820 CSS pixels.
+pub fn phone_like() -> bool {
+    let Some(w) = web_sys::window() else {
+        return false;
+    };
+    let px = |v: Result<JsValue, JsValue>| v.ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let short = px(w.inner_width()).min(px(w.inner_height()));
+    touch_screen() && short > 0.0 && short < 820.0
+}
+
 /// Downloads `url` (relative to the page) and hands it to the app as the
 /// file `name`, as if it had been dropped on the page.
 pub fn fetch_file(url: &str, name: String, ctx: &egui::Context, tx: &Sender<Incoming>) {

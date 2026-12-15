@@ -77,7 +77,9 @@ What works today:
   `--view X,Y,Z,DISTANCE,YAW,PITCH` (or `?view=` in the browser) opens it at a viewpoint, as
   shown and copied under *Camera*; `--ground 1000 --scatter 100000 tree.sog` (or `?ground` and
   `?scatter=` with a dropped file) spreads copies of a file over a new ground.
-- **Runs in the browser too** (WebAssembly + WebGPU), published with GitHub Pages.
+- **Runs in the browser too** (WebAssembly + WebGPU), published with GitHub Pages, and on
+  **phones and tablets**: touch gestures, on-screen buttons and a fly pad, a panel that folds
+  away, and a lighter start (see [On phones and tablets](#on-phones-and-tablets)).
 
 ## Quick start
 
@@ -111,6 +113,9 @@ Linux in GitHub Actions (**Actions → CI → Artifacts**), so you can try it wi
 | [ ] or - + | (brush on) smaller / bigger brush |
 | Ctrl+Z | Undo the last stroke, scatter or clear |
 
+On a touch screen: one finger orbits (or paints, with the brush on), two fingers pan and twist
+to turn, pinch zooms, and the pad at the bottom right flies (arrows, Up and Down).
+
 ## In the browser
 
 The same viewer runs as a web page: <https://merqoz.github.io/GS_3DGS_VIEW_ENGINE/>. Drop `.ply`
@@ -136,6 +141,20 @@ Differences from the desktop app:
   in. The desktop app decodes in the background, several images at once, and reads the pieces
   straight from the file on disk.
 - No screenshot button yet.
+
+### On phones and tablets
+
+The site works on phones and tablets whose browser has WebGPU: Chrome 121+ on Android, and
+Safari on iOS and iPadOS 26. On a phone the view gets the whole screen; **Menu** (top left)
+opens the side panel, and it folds away again when you load something or tap **Hide**.
+
+- **One finger** orbits, or paints copies when **Brush** is on (**Erase** makes strokes erase,
+  **−** and **+** size the brush, **Undo** takes the last stroke back).
+- **Two fingers** pan; twist them to turn around the centre; **pinch** to zoom.
+- **The pad** at the bottom right flies: hold an arrow to move forward, back or sideways, and
+  **Up** or **Down** to rise or sink.
+- Phones start lighter: a 1-million-splat budget, a coarser ground plane, and the splats drawn
+  at about 1.5 megapixels at most and scaled up smoothly (*Image → Resolution* changes it).
 
 To build and serve it locally:
 

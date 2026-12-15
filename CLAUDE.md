@@ -35,6 +35,10 @@ Rust workspace: `gs-core` (CPU data/formats/sort), `gs-render` (wgpu + WGSL), `g
   (`Streamer::eviction_epoch`).
 - Rendering changes need a passing `cargo test -p gs-render --test golden`; without a GPU,
   install `mesa-vulkan-drivers` (lavapipe) so these tests run instead of skipping.
+- Touch: the first finger is egui's primary pointer (orbit, or paint with the brush), two-finger
+  gestures come from `multi_touch()` (pan, twist, pinch). On touch screens the view toolbar and
+  the fly pad stand in for the keys; phones (`web::phone_like`) get a lower budget, and
+  `Auto` resolution caps the drawn pixels (the resolve pass scales up bilinearly).
 - The viewer also runs in browsers (wasm32, WebGPU, one thread): use `web_time` instead of
   `std::time::Instant`, and keep threads and anything that blocks (pollster, `capture_rgba8`,
   rfd) behind `#[cfg(not(target_arch = "wasm32"))]`. Browser glue lives in `gs-viewer/src/web.rs`.

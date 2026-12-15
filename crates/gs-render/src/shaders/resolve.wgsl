@@ -34,9 +34,21 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> FsIn {
 
 @fragment
 fn fs_resolve(in: FsIn) -> @location(0) vec4<f32> {
+    // Bilinear, so an image drawn at a lower resolution than the screen
+    // (phones' dense screens) is scaled up smoothly; at the same size every
+    // pixel lands on its texel centre and is copied unchanged.
     let dims = vec2<f32>(textureDimensions(src));
-    let texel = vec2<i32>(clamp(in.uv * dims, vec2<f32>(0.0), dims - vec2<f32>(1.0)));
-    var c = textureLoad(src, texel, 0).rgb;
+    let p = in.uv * dims - vec2<f32>(0.5);
+    let base = floor(p);
+    let f = p - base;
+    let hi = vec2<i32>(dims) - vec2<i32>(1);
+    let i0 = clamp(vec2<i32>(base), vec2<i32>(0), hi);
+    let i1 = clamp(vec2<i32>(base) + vec2<i32>(1), vec2<i32>(0), hi);
+    let c00 = textureLoad(src, i0, 0).rgb;
+    let c10 = textureLoad(src, vec2<i32>(i1.x, i0.y), 0).rgb;
+    let c01 = textureLoad(src, vec2<i32>(i0.x, i1.y), 0).rgb;
+    let c11 = textureLoad(src, i1, 0).rgb;
+    var c = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
     if (params.exposure != 1.0) {
         c = linear_to_srgb(srgb_to_linear(c) * params.exposure);
     }
