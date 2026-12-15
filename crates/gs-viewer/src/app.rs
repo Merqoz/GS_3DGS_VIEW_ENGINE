@@ -165,8 +165,10 @@ struct BrushTool {
     grid: Option<(u64, u64, f32, Grid)>,
     /// Where the pointer meets the ground, while it is over the view.
     hover: Option<Vec3>,
-    /// The stroke erases (Shift held when it started).
+    /// The stroke erases (Shift held when it started, or `erase_mode`).
     erasing: bool,
+    /// Strokes erase (the on-screen Erase button, for touch screens).
+    erase_mode: bool,
     /// The stroke under way: object id and its `placements_rev` at the start.
     stroke: Option<(u64, u64)>,
     /// Where the stroke's last dab went.
@@ -193,6 +195,7 @@ impl Default for BrushTool {
             grid: None,
             hover: None,
             erasing: false,
+            erase_mode: false,
             stroke: None,
             last_dab: None,
             seed: 0,
@@ -320,6 +323,23 @@ pub struct ViewerApp {
     credits: Vec<(u64, &'static str, &'static str)>,
     /// A file being downloaded (the browser's Forest demo).
     downloading: Option<String>,
+    /// The side panel is shown (hidden at first on phone-sized screens).
+    show_panel: bool,
+    /// The panel's first state was chosen from the screen size.
+    layout_done: bool,
+    /// A phone-sized screen (narrower than 640 points): the panel covers the
+    /// view while open, so it closes again when something is loaded.
+    compact: bool,
+    /// A touch screen is in use: on-screen buttons, bigger touch targets.
+    touch: bool,
+    /// A phone: a small touch screen (lower budget and resolution).
+    phone: bool,
+    /// Drawing resolution as a share of the screen's (0 = automatic).
+    render_scale: f32,
+    /// Size of the image drawn last (physical pixels).
+    render_size: [u32; 2],
+    /// Fly direction held on the on-screen pad (touch), used next frame.
+    pad_fly: Vec3,
 
     camera: OrbitCamera,
     fly_speed: f32,
@@ -372,6 +392,11 @@ impl ViewerApp {
         #[cfg(target_arch = "wasm32")]
         let file_picker = crate::web::FilePicker::new(cc.egui_ctx.clone(), incoming.0.clone());
 
+        // Phones get a lighter start: fewer splats, less streaming room.
+        #[cfg(target_arch = "wasm32")]
+        let (touch, phone) = (crate::web::touch_screen(), crate::web::phone_like());
+        #[cfg(not(target_arch = "wasm32"))]
+        let (touch, phone) = (false, false);
         let mut app = Self {
             renderer: Renderer::new(&rs.device, &rs.queue),
             target_format: rs.target_format,
@@ -400,7 +425,9 @@ impl ViewerApp {
             // For the still image: it is drawn once, and while the camera moves
             // only a share of it is used (see `motion_share`). The browser sorts
             // on its only thread, so it starts lower.
-            budget: if cfg!(target_arch = "wasm32") {
+            budget: if phone {
+                1_000_000
+            } else if cfg!(target_arch = "wasm32") {
                 2_000_000
             } else {
                 4_000_000
@@ -415,7 +442,9 @@ impl ViewerApp {
             sog: SogOptions::default(),
             streamer: None,
             // Browsers have less memory to spare.
-            stream_pool_records: if cfg!(target_arch = "wasm32") {
+            stream_pool_records: if phone {
+                500_000
+            } else if cfg!(target_arch = "wasm32") {
                 1_000_000
             } else {
                 2_000_000
@@ -427,6 +456,14 @@ impl ViewerApp {
             pending_scatter: None,
             credits: Vec::new(),
             downloading: None,
+            show_panel: true,
+            layout_done: false,
+            compact: false,
+            touch,
+            phone,
+            render_scale: 0.0,
+            render_size: [0, 0],
+            pad_fly: Vec3::ZERO,
             camera: OrbitCamera::default(),
             fly_speed: 1.0,
             settings: RenderSettings::default(),
@@ -541,7 +578,9 @@ impl ViewerApp {
     fn add_ground(&mut self, ctx: &egui::Context) {
         let half = self.brush.ground_half.clamp(1.0, 20_000.0);
         // About one splat per 2 m², within what the platform handles well.
-        let most = if cfg!(target_arch = "wasm32") {
+        let most = if self.phone {
+            500_000.0
+        } else if cfg!(target_arch = "wasm32") {
             1_000_000.0
         } else {
             4_000_000.0
@@ -1220,7 +1259,25 @@ impl ViewerApp {
         let shift = ui.input(|i| i.modifiers.shift);
         let d = response.drag_delta();
         let mut active = false;
-        let left = response.dragged_by(egui::PointerButton::Primary) && !brush_owns_left;
+        // Two or more fingers on the view: they pan, twist to turn around
+        // the centre (and pinch to zoom, below); one finger orbits or paints.
+        let fingers = ui
+            .input(|i| i.multi_touch())
+            .filter(|_| response.hovered() || response.is_pointer_button_down_on());
+        if let Some(t) = fingers {
+            let m = t.translation_delta;
+            if m != egui::Vec2::ZERO {
+                self.camera.pan(m.x, m.y, rect.height());
+            }
+            if t.rotation_delta != 0.0 {
+                // `orbit` turns 0.006 rad per point dragged.
+                self.camera.orbit(-t.rotation_delta / 0.006, 0.0);
+            }
+            active = true;
+        }
+        let left = response.dragged_by(egui::PointerButton::Primary)
+            && !brush_owns_left
+            && fingers.is_none();
         if left || response.dragged_by(egui::PointerButton::Middle) {
             if shift && left {
                 self.camera.pan(d.x, d.y, rect.height());
@@ -1242,8 +1299,11 @@ impl ViewerApp {
                 self.camera.zoom(1.0 / pinch);
             }
         }
-        if !ui.ctx().egui_wants_keyboard_input() {
-            let dir = ui.input(|i| {
+        // W A S D, Q E (unless a text field has the keys) and the on-screen pad fly.
+        let keys = if ui.ctx().egui_wants_keyboard_input() {
+            Vec3::ZERO
+        } else {
+            ui.input(|i| {
                 let mut v = Vec3::ZERO;
                 let mut key = |k: egui::Key, d: Vec3| {
                     if i.key_down(k) {
@@ -1257,16 +1317,17 @@ impl ViewerApp {
                 key(egui::Key::E, Vec3::Y);
                 key(egui::Key::Q, -Vec3::Y);
                 v
-            });
-            if dir != Vec3::ZERO {
-                // Speed follows the orbit distance: slow up close, fast when zoomed out.
-                let boost = if shift { 4.0 } else { 1.0 };
-                let goal = self.camera.goal();
-                let reach = goal.distance.max(self.camera.scene_radius * 1e-3);
-                let speed = reach * 0.6 * self.fly_speed * boost;
-                self.camera.fly(dir.normalize(), speed);
-                active = true;
-            }
+            })
+        };
+        let dir = keys + self.pad_fly;
+        if dir != Vec3::ZERO {
+            // Speed follows the orbit distance: slow up close, fast when zoomed out.
+            let boost = if shift { 4.0 } else { 1.0 };
+            let goal = self.camera.goal();
+            let reach = goal.distance.max(self.camera.scene_radius * 1e-3);
+            let speed = reach * 0.6 * self.fly_speed * boost;
+            self.camera.fly(dir.normalize(), speed);
+            active = true;
         }
         active
     }
@@ -1287,10 +1348,13 @@ impl ViewerApp {
         self.refresh_instances();
 
         let ppp = ui.ctx().pixels_per_point();
+        let full = rect.size() * ppp;
+        let scale = self.resolution_scale(full);
         let size = [
-            (rect.width() * ppp).round().max(1.0) as u32,
-            (rect.height() * ppp).round().max(1.0) as u32,
+            (full.x * scale).round().max(1.0) as u32,
+            (full.y * scale).round().max(1.0) as u32,
         ];
+        self.render_size = size;
         let frame = self.camera.frame_input(size);
 
         // Motion detection: anything that changes the draw list counts
@@ -1376,6 +1440,8 @@ impl ViewerApp {
             ));
         }
         self.viewport_overlays(ui, rect, mode, &frame);
+        self.view_toolbar(ui, rect);
+        self.fly_pad(ui, rect);
 
         let waiting_for_list = !current && !self.instances.is_empty();
         if moving
@@ -1420,8 +1486,8 @@ impl ViewerApp {
         }
         if mode != self.settings.mode {
             painter.text(
-                rect.left_top() + egui::vec2(10.0, 10.0),
-                egui::Align2::LEFT_TOP,
+                rect.right_top() + egui::vec2(-10.0, 10.0),
+                egui::Align2::RIGHT_TOP,
                 format!("{} (moving)", mode.label()),
                 egui::FontId::proportional(14.0),
                 text_color,
@@ -1436,6 +1502,16 @@ impl ViewerApp {
     fn brush_overlay(&self, painter: &egui::Painter, rect: egui::Rect, frame: &FrameInput) {
         let target = self.selected_index().map(|k| &self.objects[k]);
         let hint = match target {
+            Some(o) if self.touch => format!(
+                "Brush: {} · {} copies · one finger {} · two fingers move, pinch zooms",
+                o.name,
+                fmt_count(o.placements.len()),
+                if self.brush.erase_mode {
+                    "erases"
+                } else {
+                    "paints"
+                }
+            ),
             Some(o) => format!(
                 "Brush: {} · {} copies · drag: paint · Shift + drag: erase · [ ] or - +: size · \
                  Alt + drag: orbit · Ctrl+Z: undo · B: done",
@@ -1444,11 +1520,14 @@ impl ViewerApp {
             ),
             None => "Brush: pick the object to paint in the panel".to_string(),
         };
-        let bottom_left = rect.left_bottom() + egui::vec2(10.0, -10.0);
-        let galley = painter.layout_no_wrap(
+        // Above the fly pad on touch screens.
+        let lift = if self.touch { 170.0 } else { 10.0 };
+        let bottom_left = rect.left_bottom() + egui::vec2(10.0, -lift);
+        let galley = painter.layout(
             hint,
             egui::FontId::proportional(14.0),
             egui::Color32::from_gray(230),
+            (rect.width() - 28.0).max(80.0),
         );
         let text_rect = egui::Align2::LEFT_BOTTOM.anchor_size(bottom_left, galley.size());
         painter.rect_filled(
@@ -1494,6 +1573,135 @@ impl ViewerApp {
         }
         if let Some(p) = to_screen(centre) {
             painter.circle_filled(p, 3.0, colour);
+        }
+    }
+
+    /// On a phone the open panel covers the view: close it once something
+    /// is on its way, so the result shows.
+    fn close_panel_if_compact(&mut self) {
+        if self.compact {
+            self.show_panel = false;
+        }
+    }
+
+    /// Share of the full resolution to draw at. Auto draws everything on
+    /// computers (up to about 4K) and keeps phones, whose screens are very
+    /// dense and whose GPUs fill fewer pixels, under about 1.5 megapixels.
+    fn resolution_scale(&self, full: egui::Vec2) -> f32 {
+        if self.render_scale > 0.0 {
+            return self.render_scale;
+        }
+        let most = if self.touch { 1.5e6 } else { 8.3e6 };
+        (most / (full.x * full.y).max(1.0)).sqrt().min(1.0)
+    }
+
+    /// Buttons over the view for what the keyboard does on a computer
+    /// (shown on touch screens, and to bring the hidden panel back).
+    fn view_toolbar(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        // With the panel open on a phone there is no room (the panel has it all).
+        if (self.show_panel && !self.touch) || rect.width() < 220.0 {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        egui::Area::new(egui::Id::unique("view toolbar"))
+            .fixed_pos(rect.left_top() + egui::vec2(8.0, 8.0))
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.set_max_width(rect.width() - 32.0);
+                        if !self.show_panel && ui.button("Menu").clicked() {
+                            self.show_panel = true;
+                        }
+                        ui.toggle_value(&mut self.brush.active, "Brush")
+                            .on_hover_text("Paint copies of the object picked in the panel (B)");
+                        if self.brush.active {
+                            ui.toggle_value(&mut self.brush.erase_mode, "Erase")
+                                .on_hover_text("Strokes erase copies (Shift on a keyboard)");
+                            if let Some(k) = self.selected_index() {
+                                let r = &mut self.objects[k].brush.radius;
+                                if ui.button("−").on_hover_text("Smaller brush").clicked() {
+                                    *r = (*r * 0.8).max(0.01);
+                                }
+                                if ui.button("+").on_hover_text("Bigger brush").clicked() {
+                                    *r = (*r * 1.25).min(1e5);
+                                }
+                            }
+                        }
+                        if ui
+                            .add_enabled(!self.brush.undo.is_empty(), egui::Button::new("Undo"))
+                            .clicked()
+                        {
+                            self.undo_placements();
+                        }
+                        if ui.button("Frame").on_hover_text("Frame all (F)").clicked() {
+                            self.frame_all();
+                        }
+                    });
+                });
+            });
+    }
+
+    /// A pad for flying on touch screens (W A S D, E and Q on a keyboard):
+    /// hold a button to move. Read on the next frame's camera input.
+    fn fly_pad(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        self.pad_fly = Vec3::ZERO;
+        if !self.touch || rect.width() < 220.0 || rect.height() < 320.0 {
+            return;
+        }
+        let button = egui::vec2(46.0, 46.0);
+        let gap = 6.0;
+        let side = 3.0 * button.x + 2.0 * gap;
+        let ctx = ui.ctx().clone();
+        let mut dir = Vec3::ZERO;
+        egui::Area::new(egui::Id::unique("fly pad"))
+            .fixed_pos(rect.right_bottom() - egui::vec2(side + 14.0, side + 14.0))
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                let cells: [[Option<PadButton>; 3]; 3] = [
+                    [
+                        Some(("Up", Vec3::Y, "Rise")),
+                        Some(("↑", Vec3::Z, "Forward")),
+                        Some(("Down", -Vec3::Y, "Sink")),
+                    ],
+                    [
+                        Some(("←", -Vec3::X, "Left")),
+                        None,
+                        Some(("→", Vec3::X, "Right")),
+                    ],
+                    [None, Some(("↓", -Vec3::Z, "Back")), None],
+                ];
+                egui::Grid::new("fly pad grid")
+                    .spacing(egui::vec2(gap, gap))
+                    .show(ui, |ui| {
+                        for row in cells {
+                            for cell in row {
+                                match cell {
+                                    Some((label, d, tip)) => {
+                                        let b = egui::Button::new(
+                                            egui::RichText::new(label)
+                                                .size(17.0)
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_black_alpha(150));
+                                        let r = ui.add_sized(button, b).on_hover_text(tip);
+                                        if r.is_pointer_button_down_on() {
+                                            dir += d;
+                                        }
+                                    }
+                                    None => {
+                                        ui.allocate_space(button);
+                                    }
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        if dir != Vec3::ZERO {
+            self.pad_fly = dir;
+            ctx.request_repaint();
         }
     }
 
@@ -1546,9 +1754,11 @@ impl ViewerApp {
                 i.pointer.primary_down(),
             )
         });
-        if alt {
+        if alt || ui.input(|i| i.multi_touch()).is_some() {
+            // Alt + drag orbits; two fingers move the camera.
             return false;
         }
+        let shift = shift || self.brush.erase_mode;
         let pointer = response.hover_pos().or(response.interact_pointer_pos());
         let height = self.ground_height();
         self.brush.hover = pointer.and_then(|p| self.ground_hit(p, rect, height));
@@ -1698,7 +1908,16 @@ impl ViewerApp {
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui.add_space(4.0);
-        ui.heading("GS 3DGS View Engine");
+        ui.horizontal(|ui| {
+            ui.heading("GS 3DGS View Engine");
+            if ui
+                .small_button("Hide")
+                .on_hover_text("Hide this panel for a bigger view (Menu brings it back)")
+                .clicked()
+            {
+                self.show_panel = false;
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Open…")
@@ -1706,9 +1925,11 @@ impl ViewerApp {
                 .clicked()
             {
                 self.open_dialog(&ctx);
+                self.close_panel_if_compact();
             }
             if ui.button("Demo scene").clicked() {
                 self.load_demo(&ctx);
+                self.close_panel_if_compact();
             }
             if ui
                 .button("1M terrain")
@@ -1716,6 +1937,7 @@ impl ViewerApp {
                 .clicked()
             {
                 self.load_terrain(&ctx, 1_000_000);
+                self.close_panel_if_compact();
             }
             if ui
                 .button("Forest")
@@ -1727,6 +1949,7 @@ impl ViewerApp {
                 .clicked()
             {
                 self.load_forest_demo(&ctx);
+                self.close_panel_if_compact();
             }
         });
         if let Some(d) = &self.downloading {
@@ -1787,7 +2010,9 @@ impl ViewerApp {
                      B: object brush on / off (Esc: off)\n\
                      \u{2003}left drag: paint   Shift + drag: erase\n\
                      \u{2003}[ ] or - +: brush size   Alt + drag: orbit\n\
-                     Ctrl+Z: undo painting",
+                     Ctrl+Z: undo painting\n\
+                     Touch: one finger orbits (or paints with the brush),\n\
+                     \u{2003}two fingers pan, pinch zooms, the pad flies",
                 );
             });
     }
@@ -2438,6 +2663,30 @@ impl ViewerApp {
     }
 
     fn image_section(&mut self, ui: &mut egui::Ui) {
+        let label = |s: f32| {
+            if s > 0.0 {
+                format!("{:.0}%", s * 100.0)
+            } else {
+                "Auto".to_string()
+            }
+        };
+        egui::ComboBox::from_label("Resolution")
+            .selected_text(label(self.render_scale))
+            .show_ui(ui, |ui| {
+                for s in [0.0, 1.0, 0.75, 0.5] {
+                    ui.selectable_value(&mut self.render_scale, s, label(s));
+                }
+            })
+            .response
+            .on_hover_text(
+                "Share of the screen's pixels the splats are drawn at (then scaled up). \
+                 Auto draws everything on computers and keeps phones, whose screens are \
+                 very dense, under about 1.5 megapixels.",
+            );
+        ui.weak(format!(
+            "Drawing {} × {} pixels",
+            self.render_size[0], self.render_size[1]
+        ));
         ui.add(egui::Slider::new(&mut self.settings.exposure, -3.0..=3.0).text("Exposure (EV)"));
         ui.horizontal(|ui| {
             ui.label("Background");
@@ -2623,17 +2872,46 @@ impl eframe::App for ViewerApp {
         }
 
         let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        self.compact = screen.width() < 640.0;
+        if !self.layout_done {
+            // Phone-sized screens start with the whole view; Menu opens the panel.
+            self.layout_done = true;
+            self.show_panel = screen.width() >= 640.0;
+            if self.touch {
+                touch_style(&ctx);
+            }
+        }
+        if !self.touch && ui.input(|i| i.any_touches()) {
+            self.touch = true;
+            touch_style(&ctx);
+        }
         self.poll_loads(&ctx);
         self.handle_shortcuts(&ctx);
 
-        egui::Panel::left("controls")
-            .resizable(true)
-            .default_size(320.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
-            });
+        if self.show_panel {
+            egui::Panel::left("controls")
+                .resizable(true)
+                .default_size(320.0f32.min(screen.width() * 0.88))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
+                });
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui, dt.min(0.1)));
     }
+}
+
+/// A button of the fly pad: label, direction (as W A S D, E Q) and tooltip.
+type PadButton = (&'static str, Vec3, &'static str);
+
+/// Bigger buttons, sliders and gaps for fingers.
+fn touch_style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|s| {
+        s.spacing.interact_size.y = s.spacing.interact_size.y.max(30.0);
+        s.spacing.button_padding = egui::vec2(10.0, 6.0);
+        s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        s.spacing.slider_width = s.spacing.slider_width.max(150.0);
+    });
 }
 
 /// Where the Forest demo's tree is: `demo/` next to the app (release

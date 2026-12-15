@@ -23,6 +23,12 @@
 
         html,
         body {
+            /* No pull-to-refresh or rubber-band scrolling on phones. */
+            overscroll-behavior: none;
+        }
+
+        html,
+        body {
             overflow: hidden;
             margin: 0 !important;
             padding: 0 !important;
@@ -32,6 +38,8 @@
         }
 
         canvas {
+            /* Every finger gesture on the view goes to the viewer. */
+            touch-action: none;
             display: block;
             position: absolute;
             top: 0;
