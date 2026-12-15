@@ -40,5 +40,6 @@ web-sys = { workspace = true, features = [
     "HtmlInputElement",
     "Navigator",
     "Node",
+    "Response",
     "Window",
 ] }

@@ -22,7 +22,8 @@ pub struct SortJob {
     pub assets: Arc<Vec<Arc<SplatAsset>>>,
     /// Resident streamed runs per asset (may be empty).
     pub streams: Arc<Vec<Option<StreamView>>>,
-    pub instances: Vec<Instance>,
+    /// Shared with the caller, who uploads the same instances with the list.
+    pub instances: Arc<Vec<Instance>>,
     pub view: View,
     pub params: LodParams,
 }
@@ -89,7 +90,7 @@ mod tests {
             id: 7,
             assets,
             streams: Arc::default(),
-            instances: vec![Instance::new(0, Mat4::IDENTITY)],
+            instances: Arc::new(vec![Instance::new(0, Mat4::IDENTITY)]),
             view,
             params: LodParams::default(),
         }));

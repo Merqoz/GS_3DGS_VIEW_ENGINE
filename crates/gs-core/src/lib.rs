@@ -15,6 +15,7 @@
 pub mod archive;
 pub mod asset;
 pub mod cloud;
+pub mod forest;
 pub mod lod;
 pub mod ply;
 pub mod record;

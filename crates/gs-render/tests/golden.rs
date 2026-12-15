@@ -329,6 +329,104 @@ fn streamed_pool_records_render_like_loaded_ones() {
 }
 
 #[test]
+fn copies_far_from_the_origin_render_like_ones_at_the_origin() {
+    let Some(gpu) = gpu() else { return };
+    let mut a = Splat::new(
+        Vec3::new(-0.4, 0.1, 0.0),
+        0.25,
+        Vec3::new(0.9, 0.5, 0.2),
+        1.0,
+    );
+    a.sh1 = [0.0, 0.0, 0.0, 0.5, -0.5, 0.5, 0.0, 0.0, 0.0];
+    let b = Splat::new(
+        Vec3::new(0.5, -0.2, -0.3),
+        0.3,
+        Vec3::new(0.2, 0.4, 0.9),
+        0.8,
+    );
+    let asset = Arc::new(SplatAsset::from_cloud("test", &cloud(&[a, b])));
+    let set = settings(GaussianMode::Soft, true);
+    // The same view of the same copy at the origin and 200 km away:
+    // transforms are relative to the instances' middle (in f64), so nothing
+    // is lost to f32 rounding.
+    let shot = |offset: Vec3| {
+        let mut r = Renderer::new(&gpu.device, &gpu.queue);
+        r.upload_assets(&[&asset]).unwrap();
+        let frame = FrameInput::look_at(EYE + offset, offset, 60.0, [96, 96]);
+        let instances = [Instance::new(0, Mat4::from_translation(offset))];
+        let mut list = DrawList::default();
+        LodBuilder::default().build(
+            std::slice::from_ref(&asset),
+            &instances,
+            &frame.lod_view(),
+            &LodParams {
+                detail: f32::MAX,
+                budget: u32::MAX,
+                ..Default::default()
+            },
+            &mut list,
+        );
+        r.upload_draw_list(&list.entries);
+        let input = [InstanceInput {
+            asset: 0,
+            model: instances[0].model,
+        }];
+        r.render(&frame, &set, &input);
+        r.capture_rgba8(&set).unwrap().2
+    };
+    let here = shot(Vec3::ZERO);
+    let there = shot(Vec3::new(150_000.0, 300.0, -140_000.0));
+    let worst = here
+        .iter()
+        .zip(&there)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(here.iter().any(|&v| v > 40), "scene rendered");
+    assert!(worst <= 3, "largest difference {worst}");
+}
+
+#[test]
+fn instances_stay_on_the_gpu_between_frames() {
+    let Some(gpu) = gpu() else { return };
+    let c = cloud(&[Splat::new(Vec3::ZERO, 0.3, Vec3::ONE, 1.0)]);
+    let asset = Arc::new(SplatAsset::from_cloud("one", &c));
+    let mut r = Renderer::new(&gpu.device, &gpu.queue);
+    r.upload_assets(&[&asset]).unwrap();
+    let set = settings(GaussianMode::Soft, true);
+    let left = Mat4::from_translation(Vec3::new(-0.8, 0.0, 0.0));
+    let right = Mat4::from_translation(Vec3::new(0.8, 0.0, 0.0));
+    r.set_instances(&[
+        InstanceInput {
+            asset: 0,
+            model: left,
+        },
+        InstanceInput {
+            asset: 0,
+            model: right,
+        },
+    ]);
+    let instances = [Instance::new(0, left), Instance::new(0, right)];
+    // Two frames from different cameras, instances set only once.
+    for eye in [EYE, Vec3::new(0.0, 0.5, 4.0)] {
+        let frame = FrameInput::look_at(eye, Vec3::ZERO, 60.0, [96, 96]);
+        let mut list = DrawList::default();
+        LodBuilder::default().build(
+            std::slice::from_ref(&asset),
+            &instances,
+            &frame.lod_view(),
+            &LodParams::default(),
+            &mut list,
+        );
+        r.upload_draw_list(&list.entries);
+        r.render_frame(&frame, &set);
+        let (w, _h, px) = r.capture_rgba8(&set).unwrap();
+        let lit = |x: u32| px[((48 * w + x) * 4) as usize] > 100;
+        assert!(lit(48 - 16) && lit(48 + 16), "both copies drawn from {eye}");
+    }
+}
+
+#[test]
 fn many_instances_draw_every_copy() {
     let Some(gpu) = gpu() else { return };
     // 100 copies of one white splat on a 10 x 10 grid, seen from above.

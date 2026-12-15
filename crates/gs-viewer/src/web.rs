@@ -77,7 +77,9 @@ pub fn start() {
 }
 
 /// `?demo` and `?terrain=N` in the page URL load a scene at start-up;
-/// `?copies=N` gives it N copies; `?view=X,Y,Z,DIST,YAW,PITCH` sets the camera.
+/// `?copies=N` gives it N copies; `?view=X,Y,Z,DIST,YAW,PITCH` sets the camera;
+/// `?ground=HALF` adds a ground plane and `?scatter=N` spreads N copies of
+/// the first object loaded over it; `?forest` starts the Forest demo.
 fn start_items(query: &BTreeMap<String, Vec<String>>) -> Vec<StartItem> {
     let mut items = Vec::new();
     if let Some(v) = query
@@ -94,8 +96,25 @@ fn start_items(query: &BTreeMap<String, Vec<String>>) -> Vec<StartItem> {
     {
         items.push(StartItem::Copies(n));
     }
+    if let Some(values) = query.get("ground") {
+        let half: f32 = values
+            .first()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000.0);
+        items.push(StartItem::Ground(half.clamp(1.0, 20_000.0)));
+    }
+    if let Some(values) = query.get("scatter") {
+        let n: u32 = values
+            .first()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        items.push(StartItem::Scatter(n.clamp(1, 1 << 20)));
+    }
     if query.contains_key("demo") {
         items.push(StartItem::Demo);
+    }
+    if query.contains_key("forest") {
+        items.push(StartItem::Forest);
     }
     if let Some(values) = query.get("terrain") {
         let n: usize = values
@@ -176,6 +195,37 @@ impl Drop for FilePicker {
     fn drop(&mut self) {
         self.input.remove();
     }
+}
+
+/// Downloads `url` (relative to the page) and hands it to the app as the
+/// file `name`, as if it had been dropped on the page.
+pub fn fetch_file(url: &str, name: String, ctx: &egui::Context, tx: &Sender<Incoming>) {
+    let (url, ctx, tx) = (url.to_string(), ctx.clone(), tx.clone());
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = fetch_bytes(&url)
+            .await
+            .map_err(|e| format!("could not download {url}: {e}"));
+        let _ = tx.send((name, result));
+        ctx.request_repaint();
+    });
+}
+
+async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let js_error = |e: JsValue| e.as_string().unwrap_or_else(|| format!("{e:?}"));
+    let window = web_sys::window().ok_or("no window")?;
+    let response: web_sys::Response =
+        wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url))
+            .await
+            .map_err(js_error)?
+            .dyn_into()
+            .map_err(js_error)?;
+    if !response.ok() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let buffer = wasm_bindgen_futures::JsFuture::from(response.array_buffer().map_err(js_error)?)
+        .await
+        .map_err(js_error)?;
+    Ok(js_sys::Uint8Array::new(&buffer).to_vec())
 }
 
 /// Reads a file dropped on the page.

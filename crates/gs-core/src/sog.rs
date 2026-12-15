@@ -492,6 +492,7 @@ pub fn load_single(
         leaf_span: Vec::new(),
         stream: None,
     };
+    asset.split_spatially(crate::asset::LEAF_SPLATS);
     asset.finish();
     asset.validate().map_err(malformed)?;
     Ok(asset)

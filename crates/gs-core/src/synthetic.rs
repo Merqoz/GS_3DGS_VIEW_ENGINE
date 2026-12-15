@@ -168,6 +168,65 @@ pub fn line_along_z(n: usize, z0: f32, z1: f32) -> SplatCloud {
     w.cloud
 }
 
+/// Smooth value noise in [0, 1] (bilinear over a hashed lattice, smoothstep).
+pub(crate) fn value_noise(x: f32, z: f32, seed: u32) -> f32 {
+    let hash = |i: i32, j: i32| {
+        let mut h =
+            (i as u32).wrapping_mul(0x8da6_b343) ^ (j as u32).wrapping_mul(0xd816_3841) ^ seed;
+        h ^= h >> 13;
+        h = h.wrapping_mul(0x5bd1_e995);
+        h ^= h >> 15;
+        (h & 0xffff) as f32 / 65535.0
+    };
+    let (i, j) = (x.floor() as i32, z.floor() as i32);
+    let (fx, fz) = (x - x.floor(), z - z.floor());
+    let (sx, sz) = (fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz));
+    let a = hash(i, j) + (hash(i + 1, j) - hash(i, j)) * sx;
+    let b = hash(i, j + 1) + (hash(i + 1, j + 1) - hash(i, j + 1)) * sx;
+    a + (b - a) * sz
+}
+
+/// A flat ground of `n` splats covering `-half..half` in x and z at height
+/// 0 (Y up): flat discs on a jittered grid, coloured like a meadow and
+/// forest floor (dry and green grass, moss, bare soil) by smooth noise.
+pub fn ground_plane(half: f32, n: usize) -> SplatCloud {
+    let mut w = Writer::new(0);
+    let mut rng = Rng(0x2545_f491);
+    let side = (n.max(1) as f32).sqrt().ceil() as usize;
+    let spacing = 2.0 * half / side as f32;
+    let dry = Vec3::new(0.46, 0.42, 0.27);
+    let green = Vec3::new(0.24, 0.36, 0.16);
+    let moss = Vec3::new(0.18, 0.27, 0.12);
+    let soil = Vec3::new(0.27, 0.21, 0.15);
+    for row in 0..side {
+        for col in 0..side {
+            if row * side + col >= n {
+                break;
+            }
+            let x = -half + (col as f32 + rng.range(0.1, 0.9)) * spacing;
+            let z = -half + (row as f32 + rng.range(0.1, 0.9)) * spacing;
+            // Large patches of dry and green grass, smaller moss and soil.
+            let wide =
+                value_noise(x / 90.0, z / 90.0, 1) * 0.7 + value_noise(x / 23.0, z / 23.0, 2) * 0.3;
+            let fine = value_noise(x / 6.0, z / 6.0, 3);
+            let mut c = dry.lerp(green, ((wide - 0.35) * 2.5).clamp(0.0, 1.0));
+            c = c.lerp(moss, ((fine - 0.62) * 3.0).clamp(0.0, 1.0) * 0.8);
+            c = c.lerp(soil, ((0.3 - fine) * 3.0).clamp(0.0, 1.0) * 0.7);
+            let jitter = rng.range(0.85, 1.1);
+            let size = spacing * rng.range(0.55, 0.8);
+            w.push(
+                Vec3::new(x, 0.0, z),
+                Vec3::new(size, spacing * 0.02, size * rng.range(0.7, 1.0)),
+                Quat::from_rotation_y(rng.range(0.0, TAU)),
+                c * jitter,
+                1.0,
+                &[],
+            );
+        }
+    }
+    w.cloud
+}
+
 /// A procedural landscape with `n` splats over 400 m x 400 m, for testing
 /// performance with large scenes.
 pub fn terrain(n: usize) -> SplatCloud {
@@ -224,6 +283,20 @@ pub fn demo_sh_offset(dir_z: f32) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ground_plane_is_flat_and_covers_its_square() {
+        let c = super::ground_plane(50.0, 10_000);
+        assert_eq!(c.len(), 10_000);
+        c.validate().unwrap();
+        assert!(
+            c.positions
+                .iter()
+                .all(|p| p[1] == 0.0 && p[0].abs() <= 50.0 && p[2].abs() <= 50.0)
+        );
+        let b = c.bounds();
+        assert!(b.min.x < -48.0 && b.max.x > 48.0 && b.min.z < -48.0 && b.max.z > 48.0);
+    }
+
     use super::*;
 
     #[test]
