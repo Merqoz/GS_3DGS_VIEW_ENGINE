@@ -6,23 +6,23 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use glam::{Mat4, Quat, Vec3};
-use gs_core::sort::{DepthSorter, ObjectDepth, SortParams, SortScene};
-use gs_core::{CloudKind, SplatCloud, UpAxis};
+use gs_core::lod::{DrawList, Instance, LodBuilder, LodParams};
+use gs_core::{CloudKind, SplatAsset, SplatCloud, UpAxis};
 use gs_render::headless::{self, Headless};
-use gs_render::{DisplayMode, FrameInput, GaussianMode, ObjectInput, RenderSettings, Renderer};
+use gs_render::{DisplayMode, FrameInput, GaussianMode, InstanceInput, RenderSettings, Renderer};
 
 /// The GPU shared by all tests, plus a lock so they take turns. Software
 /// drivers (lavapipe in CI) have crashed when several test threads created
 /// devices and rendered at the same time.
 struct Gpu {
     _turn: MutexGuard<'static, ()>,
-    device: &'static Headless,
+    headless: &'static Headless,
 }
 
 impl std::ops::Deref for Gpu {
     type Target = Headless;
     fn deref(&self) -> &Headless {
-        self.device
+        self.headless
     }
 }
 
@@ -41,9 +41,9 @@ fn gpu() -> Option<Gpu> {
         }
         h
     });
-    device.as_ref().map(|device| Gpu {
+    device.as_ref().map(|headless| Gpu {
         _turn: turn,
-        device,
+        headless,
     })
 }
 
@@ -108,32 +108,41 @@ fn render(
     size: u32,
     settings: &RenderSettings,
 ) -> Image {
+    render_paged(gpu, c, model, eye, size, settings, None)
+}
+
+/// Like [`render`], with at most `page_limit` records per storage page.
+fn render_paged(
+    gpu: &Headless,
+    c: &SplatCloud,
+    model: Mat4,
+    eye: Vec3,
+    size: u32,
+    settings: &RenderSettings,
+    page_limit: Option<usize>,
+) -> Image {
     let mut r = Renderer::new(&gpu.device, &gpu.queue);
-    r.upload_scene(&[c]).unwrap();
+    r.set_page_limit(page_limit);
+    let asset = Arc::new(SplatAsset::from_cloud("test", c));
+    r.upload_assets(&[&asset]).unwrap();
     let frame = FrameInput::look_at(eye, Vec3::ZERO, 60.0, [size, size]);
-    if settings.mode == DisplayMode::Splats {
-        let scene = SortScene::new(vec![Arc::new(c.clone())]);
-        let mut order = Vec::new();
-        DepthSorter::default().sort(
-            &scene,
-            &[ObjectDepth {
-                object: 0,
-                depth_row: frame.depth_row(&model),
-                visible: true,
-            }],
-            &SortParams::default(),
-            &mut order,
-        );
-        r.upload_order(&order);
-    }
-    r.render(
-        &frame,
-        settings,
-        &[ObjectInput {
-            model,
-            visible: true,
-        }],
+    // Everything at full detail: these tests check the rendering maths.
+    let params = LodParams {
+        detail: f32::MAX,
+        budget: u32::MAX,
+        sort: settings.mode.needs_sort(),
+        ..Default::default()
+    };
+    let mut list = DrawList::default();
+    LodBuilder::default().build(
+        &[asset],
+        &[Instance::new(0, model)],
+        &frame.lod_view(),
+        &params,
+        &mut list,
     );
+    r.upload_draw_list(&list.entries);
+    r.render(&frame, settings, &[InstanceInput { asset: 0, model }]);
     let (w, _h, px) = r.capture_rgba8(settings).unwrap();
     Image { w, px }
 }
@@ -193,6 +202,96 @@ fn opaque_centre_shows_the_splat_colour() {
         );
         assert_near(img.at(64, 64), color.to_array(), 1, "centre pixel");
         assert_near(img.at(2, 2), [0.0; 3], 0, "corner pixel");
+    }
+}
+
+#[test]
+fn records_split_over_pages_render_the_same() {
+    let Some(gpu) = gpu() else { return };
+    let c = cloud(&[
+        Splat::new(
+            Vec3::new(-0.8, 0.0, 0.0),
+            0.3,
+            Vec3::new(1.0, 0.2, 0.2),
+            1.0,
+        ),
+        Splat::new(
+            Vec3::new(0.0, 0.5, -0.5),
+            0.3,
+            Vec3::new(0.2, 1.0, 0.2),
+            0.8,
+        ),
+        Splat::new(Vec3::new(0.8, 0.0, 0.5), 0.3, Vec3::new(0.2, 0.2, 1.0), 0.6),
+    ]);
+    let set = settings(GaussianMode::Soft, false);
+    let one_page = render(&gpu, &c, Mat4::IDENTITY, EYE, 96, &set);
+    // One record per page: the three splats land in pages 0, 1 and 2.
+    let paged = render_paged(&gpu, &c, Mat4::IDENTITY, EYE, 96, &set, Some(1));
+    assert!(one_page.px.iter().any(|&v| v > 40), "scene rendered");
+    assert_eq!(one_page.px, paged.px);
+    // Too many records for four pages is an error, not a silent cut.
+    let mut r = Renderer::new(&gpu.device, &gpu.queue);
+    r.set_page_limit(Some(1));
+    let five = cloud(&[
+        Splat::new(Vec3::ZERO, 0.3, Vec3::ONE, 1.0),
+        Splat::new(Vec3::ZERO, 0.3, Vec3::ONE, 1.0),
+        Splat::new(Vec3::ZERO, 0.3, Vec3::ONE, 1.0),
+        Splat::new(Vec3::ZERO, 0.3, Vec3::ONE, 1.0),
+        Splat::new(Vec3::ZERO, 0.3, Vec3::ONE, 1.0),
+    ]);
+    assert!(
+        r.upload_assets(&[&SplatAsset::from_cloud("five", &five)])
+            .is_err()
+    );
+}
+
+#[test]
+fn many_instances_draw_every_copy() {
+    let Some(gpu) = gpu() else { return };
+    // 100 copies of one white splat on a 10 x 10 grid, seen from above.
+    let c = cloud(&[Splat::new(Vec3::ZERO, 0.15, Vec3::ONE, 1.0)]);
+    let asset = Arc::new(SplatAsset::from_cloud("dot", &c));
+    let models: Vec<Mat4> = (0..100)
+        .map(|k| {
+            Mat4::from_translation(Vec3::new((k % 10) as f32 - 4.5, (k / 10) as f32 - 4.5, 0.0))
+        })
+        .collect();
+    let mut r = Renderer::new(&gpu.device, &gpu.queue);
+    r.upload_assets(&[&asset]).unwrap();
+    let frame = FrameInput::look_at(Vec3::new(0.0, 0.0, 12.0), Vec3::ZERO, 60.0, [128, 128]);
+    let instances: Vec<Instance> = models
+        .iter()
+        .map(|&model| Instance::new(0, model))
+        .collect();
+    let mut list = DrawList::default();
+    let params = LodParams {
+        detail: f32::MAX,
+        budget: u32::MAX,
+        ..Default::default()
+    };
+    LodBuilder::default().build(
+        std::slice::from_ref(&asset),
+        &instances,
+        &frame.lod_view(),
+        &params,
+        &mut list,
+    );
+    assert_eq!(list.entries.len(), 100);
+    r.upload_draw_list(&list.entries);
+    let gpu_instances: Vec<InstanceInput> = models
+        .iter()
+        .map(|&model| InstanceInput { asset: 0, model })
+        .collect();
+    let set = settings(GaussianMode::Soft, true);
+    r.render(&frame, &set, &gpu_instances);
+    let (w, _h, px) = r.capture_rgba8(&set).unwrap();
+    let img = Image { w, px };
+    // Every grid point shows a bright dot.
+    let f = frame.proj.y_axis.y * 64.0 / 12.0;
+    for k in 0..100 {
+        let (x, y) = ((k % 10) as f32 - 4.5, (k / 10) as f32 - 4.5);
+        let (px, py) = ((64.0 + x * f).round() as u32, (64.0 - y * f).round() as u32);
+        assert!(img.at(px, py)[0] > 128, "copy {k} missing at ({px}, {py})");
     }
 }
 

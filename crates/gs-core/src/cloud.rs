@@ -95,35 +95,7 @@ impl SplatCloud {
     /// (e.g. `0.02` drops 2% at both ends). Captures often contain a few
     /// far-away floaters that would otherwise make "frame all" useless.
     pub fn robust_bounds(&self, trim: f32) -> Aabb {
-        let n = self.len();
-        if n == 0 {
-            return Aabb::EMPTY;
-        }
-        // Sample at most ~200k points so this stays fast for huge scenes.
-        let step = (n / 200_000).max(1);
-        let mut axes: [Vec<f32>; 3] = Default::default();
-        for p in self.positions.iter().step_by(step) {
-            for (axis, v) in axes.iter_mut().zip(p) {
-                if v.is_finite() {
-                    axis.push(*v);
-                }
-            }
-        }
-        let mut min = Vec3::ZERO;
-        let mut max = Vec3::ZERO;
-        for (k, axis) in axes.iter_mut().enumerate() {
-            if axis.is_empty() {
-                return Aabb::EMPTY;
-            }
-            let last = axis.len() - 1;
-            let lo = ((last as f32) * trim).floor() as usize;
-            let hi = ((last as f32) * (1.0 - trim)).ceil() as usize;
-            let lo_v = *axis.select_nth_unstable_by(lo, f32::total_cmp).1;
-            let hi_v = *axis.select_nth_unstable_by(hi.min(last), f32::total_cmp).1;
-            min[k] = lo_v;
-            max[k] = hi_v;
-        }
-        Aabb { min, max }
+        robust_bounds_of(self.len(), |i| self.positions[i], trim)
     }
 
     /// Typical spacing between neighbouring points, estimated from the
@@ -140,11 +112,50 @@ impl SplatCloud {
     }
 }
 
+/// Bounds of `n` points that ignore the outermost `trim` fraction on each
+/// axis (see [`SplatCloud::robust_bounds`]). Samples at most ~200k points.
+pub fn robust_bounds_of(n: usize, position: impl Fn(usize) -> [f32; 3], trim: f32) -> Aabb {
+    if n == 0 {
+        return Aabb::EMPTY;
+    }
+    let step = (n / 200_000).max(1);
+    let mut axes: [Vec<f32>; 3] = Default::default();
+    for i in (0..n).step_by(step) {
+        let p = position(i);
+        for (axis, v) in axes.iter_mut().zip(p) {
+            if v.is_finite() {
+                axis.push(v);
+            }
+        }
+    }
+    let mut min = Vec3::ZERO;
+    let mut max = Vec3::ZERO;
+    for (k, axis) in axes.iter_mut().enumerate() {
+        if axis.is_empty() {
+            return Aabb::EMPTY;
+        }
+        let last = axis.len() - 1;
+        let lo = ((last as f32) * trim).floor() as usize;
+        let hi = ((last as f32) * (1.0 - trim)).ceil() as usize;
+        let lo_v = *axis.select_nth_unstable_by(lo, f32::total_cmp).1;
+        let hi_v = *axis.select_nth_unstable_by(hi.min(last), f32::total_cmp).1;
+        min[k] = lo_v;
+        max[k] = hi_v;
+    }
+    Aabb { min, max }
+}
+
 /// Axis-aligned bounding box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
     pub min: Vec3,
     pub max: Vec3,
+}
+
+impl Default for Aabb {
+    fn default() -> Self {
+        Self::EMPTY
+    }
 }
 
 impl Aabb {

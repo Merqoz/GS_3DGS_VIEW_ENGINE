@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
-use crate::cloud::{Aabb, SplatCloud};
+use crate::asset::SplatAsset;
+use crate::cloud::Aabb;
 
 /// Which axis points "up" in the source data.
 ///
@@ -79,34 +80,152 @@ impl Transform {
     }
 }
 
-/// One object in the scene.
+/// A grid of copies of an object (instances that share its splat data).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Copies {
+    /// How many copies, the object itself included (1 = no extra copies).
+    pub count: u32,
+    /// Distance between neighbouring copies in world units; 0 = automatic
+    /// (the object's footprint plus 10%).
+    pub spacing: f32,
+}
+
+impl Default for Copies {
+    fn default() -> Self {
+        Self {
+            count: 1,
+            spacing: 0.0,
+        }
+    }
+}
+
+/// One object in the scene: an asset placed in the world, optionally repeated
+/// as a grid of copies on the ground (world XZ) plane.
 #[derive(Clone, Debug)]
 pub struct SceneObject {
     /// Stable id (survives removing other objects).
     pub id: u64,
     pub name: String,
-    pub cloud: Arc<SplatCloud>,
+    pub asset: Arc<SplatAsset>,
     pub transform: Transform,
     pub visible: bool,
-    /// Bounds of the bulk of the splats, in object space (floaters trimmed).
+    /// Bounds of the bulk of the splats, in asset space (floaters trimmed).
     pub local_bounds: Aabb,
+    pub copies: Copies,
+    /// Only splats inside this box (asset space) are drawn. Scans usually
+    /// carry a sky dome and stray splats around the area of interest, which
+    /// matter once an object is repeated many times.
+    pub crop: Option<Aabb>,
 }
 
 impl SceneObject {
-    pub fn new(id: u64, name: impl Into<String>, cloud: Arc<SplatCloud>) -> Self {
-        let local_bounds = cloud.robust_bounds(0.02);
+    pub fn new(id: u64, name: impl Into<String>, asset: Arc<SplatAsset>) -> Self {
+        let local_bounds = asset.framing_bounds;
         Self {
             id,
             name: name.into(),
-            cloud,
+            asset,
             transform: Transform::default(),
             visible: true,
             local_bounds,
+            copies: Copies::default(),
+            crop: None,
         }
     }
 
-    /// Robust bounds in world space.
+    /// Index of the asset-space axis that points up in the world.
+    pub fn up_axis_index(&self) -> usize {
+        match self.transform.up_axis {
+            UpAxis::NegY | UpAxis::PosY => 1,
+            UpAxis::PosZ => 2,
+        }
+    }
+
+    /// A crop box around the main area: the bulk of the splats across the
+    /// ground, the full height along the up axis.
+    pub fn main_area_crop(&self) -> Aabb {
+        let mut b = self.local_bounds;
+        let full = self.asset.bounds();
+        if !b.is_valid() || !full.is_valid() {
+            return full;
+        }
+        let up = self.up_axis_index();
+        b.min[up] = full.min[up];
+        b.max[up] = full.max[up];
+        b
+    }
+
+    /// Grid columns for the copies (rows follow from the count).
+    pub fn copy_columns(&self) -> u32 {
+        (self.copies.count.max(1) as f32).sqrt().ceil() as u32
+    }
+
+    /// Distance between neighbouring copies in world units.
+    pub fn copy_spacing(&self) -> f32 {
+        if self.copies.spacing > 0.0 {
+            return self.copies.spacing;
+        }
+        let b = self
+            .crop
+            .unwrap_or_else(|| self.asset.bounds())
+            .transformed(&self.transform.matrix());
+        if !b.is_valid() {
+            return 1.0;
+        }
+        let s = b.size();
+        (s.x.max(s.z) * 1.1).max(1e-3)
+    }
+
+    /// Asset-to-world matrices of all copies (the first is the object itself).
+    pub fn instance_matrices(&self) -> impl Iterator<Item = Mat4> + '_ {
+        let base = self.transform.matrix();
+        let cols = self.copy_columns();
+        let step = self.copy_spacing();
+        (0..self.copies.count.max(1)).map(move |k| {
+            let offset = Vec3::new((k % cols) as f32 * step, 0.0, (k / cols) as f32 * step);
+            Mat4::from_translation(offset) * base
+        })
+    }
+
+    /// Robust bounds in world space, covering all copies.
     pub fn world_bounds(&self) -> Aabb {
-        self.local_bounds.transformed(&self.transform.matrix())
+        let one = self.local_bounds.transformed(&self.transform.matrix());
+        let n = self.copies.count.max(1);
+        if n == 1 || !one.is_valid() {
+            return one;
+        }
+        let cols = self.copy_columns();
+        let rows = n.div_ceil(cols);
+        let step = self.copy_spacing();
+        Aabb {
+            min: one.min,
+            max: one.max + Vec3::new((cols - 1) as f32 * step, 0.0, (rows - 1) as f32 * step),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic;
+
+    #[test]
+    fn copies_form_a_grid() {
+        let asset = Arc::new(SplatAsset::from_cloud("demo", &synthetic::demo_scene()));
+        let mut o = SceneObject::new(1, "demo", asset);
+        o.transform.up_axis = UpAxis::PosY;
+        o.copies = Copies {
+            count: 5,
+            spacing: 10.0,
+        };
+        let m: Vec<Mat4> = o.instance_matrices().collect();
+        assert_eq!(m.len(), 5);
+        assert_eq!(o.copy_columns(), 3);
+        assert_eq!(m[0].w_axis.truncate(), Vec3::ZERO);
+        assert_eq!(m[4].w_axis.truncate(), Vec3::new(10.0, 0.0, 10.0));
+        let b = o.world_bounds();
+        let one = o.local_bounds;
+        assert!((b.max.x - (one.max.x + 20.0)).abs() < 1e-4);
+        assert!((b.max.z - (one.max.z + 10.0)).abs() < 1e-4);
     }
 }

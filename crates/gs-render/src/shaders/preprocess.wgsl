@@ -1,32 +1,85 @@
-// Preprocess: one thread per splat. Projects the 3D Gaussian to a 2D screen
+// Preprocess: one thread per entry of the draw list. The CPU has already
+// picked which splats of which instances to draw (level of detail) and sorted
+// them back to front, so this projects each 3D Gaussian to a 2D screen
 // ellipse (EWA splatting, as in the 3DGS paper), evaluates view-dependent
-// colour and writes the result for the draw pass. Running this once per
-// splat (instead of once per quad corner in the vertex shader, as the Blender
-// addon had to) cuts the per-frame work by 4x and lets us cull early.
+// colour and writes the result for the draw pass, in draw order.
 //
-// Splat record (10 u32 words, see pack.rs):
+// Splat record (10 u32 words, see gs_core::record::SplatRecord):
 //   0..2  position xyz (f32)
-//   3     object index (low 16 bits)
+//   3     SH row in the asset's SH table (0xffffffff = none)
 //   4     rotation w, x (f16x2)
 //   5     rotation y, z (f16x2)
 //   6     log scale x, y (f16x2)
 //   7     log scale z, opacity (f16x2)
 //   8     base colour r, g (f16x2)
 //   9     base colour b, unused (f16x2)
+//
+// Draw entry (see gs_core::lod::DrawEntry): x = record index in its asset,
+// y = instance (bits 0-15) | size boost code (16-23, scale x 2^(code / 32))
+// | LOD level slot (24-31, finest = 0).
 
-struct ObjectGpu {
-    model: mat4x4<f32>,
-    // camera position in object space; w = 1 if the object is visible
+struct Instance {
+    // asset -> view
+    model_view: mat4x4<f32>,
+    // camera position in asset space
     camera_local: vec4<f32>,
+    // x = first record of the asset, y = first SH row, z = 1 if valid
+    bases: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
-@group(0) @binding(1) var<storage, read> splats: array<u32>;
+@group(0) @binding(1) var<storage, read> splats0: array<u32>;
 @group(0) @binding(2) var<storage, read> sh_rest: array<u32>;
-@group(0) @binding(3) var<storage, read> objects: array<ObjectGpu>;
-@group(0) @binding(4) var<storage, read_write> projected: array<Projected>;
+@group(0) @binding(3) var<storage, read> instances: array<Instance>;
+@group(0) @binding(4) var<storage, read> entries: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read_write> projected: array<Projected>;
+// Records are split over up to four pages so scenes larger than one storage
+// binding (128 MB on some devices) still fit.
+@group(0) @binding(6) var<storage, read> splats1: array<u32>;
+@group(0) @binding(7) var<storage, read> splats2: array<u32>;
+@group(0) @binding(8) var<storage, read> splats3: array<u32>;
 
 const SPLAT_WORDS: u32 = 10u;
+const NO_SH: u32 = 0xffffffffu;
+
+// Loads the record at `index` within `page`; ok = false if out of range.
+struct Record {
+    w: array<u32, 10>,
+    ok: bool,
+};
+
+fn load_record(page: u32, index: u32) -> Record {
+    var r: Record;
+    r.ok = false;
+    let base = index * SPLAT_WORDS;
+    switch (page) {
+        case 0u: {
+            if (base + SPLAT_WORDS <= arrayLength(&splats0)) {
+                for (var k = 0u; k < SPLAT_WORDS; k = k + 1u) { r.w[k] = splats0[base + k]; }
+                r.ok = true;
+            }
+        }
+        case 1u: {
+            if (base + SPLAT_WORDS <= arrayLength(&splats1)) {
+                for (var k = 0u; k < SPLAT_WORDS; k = k + 1u) { r.w[k] = splats1[base + k]; }
+                r.ok = true;
+            }
+        }
+        case 2u: {
+            if (base + SPLAT_WORDS <= arrayLength(&splats2)) {
+                for (var k = 0u; k < SPLAT_WORDS; k = k + 1u) { r.w[k] = splats2[base + k]; }
+                r.ok = true;
+            }
+        }
+        default: {
+            if (base + SPLAT_WORDS <= arrayLength(&splats3)) {
+                for (var k = 0u; k < SPLAT_WORDS; k = k + 1u) { r.w[k] = splats3[base + k]; }
+                r.ok = true;
+            }
+        }
+    }
+    return r;
+}
 
 const SH_C1: f32 = 0.4886025119029199;
 const SH_C2_0: f32 = 1.0925484305920792;
@@ -42,15 +95,16 @@ const SH_C3_4: f32 = -0.4570457994644658;
 const SH_C3_5: f32 = 1.445305721320277;
 const SH_C3_6: f32 = -0.5900435899266435;
 
-// Same mixer as gs_core::sort::hash32 (density subsampling must match).
-fn hash32(x_in: u32) -> u32 {
-    var x = x_in;
-    x = x ^ (x >> 16u);
-    x = x * 0x7feb352du;
-    x = x ^ (x >> 15u);
-    x = x * 0x846ca68bu;
-    x = x ^ (x >> 16u);
-    return x;
+// Debug colours for "colour by detail level" (finest first).
+fn lod_color(slot: u32) -> vec3<f32> {
+    switch (min(slot, 5u)) {
+        case 0u: { return vec3<f32>(0.95, 0.25, 0.2); }
+        case 1u: { return vec3<f32>(0.95, 0.65, 0.15); }
+        case 2u: { return vec3<f32>(0.85, 0.9, 0.2); }
+        case 3u: { return vec3<f32>(0.3, 0.85, 0.35); }
+        case 4u: { return vec3<f32>(0.2, 0.6, 0.95); }
+        default: { return vec3<f32>(0.65, 0.35, 0.95); }
+    }
 }
 
 // Quaternion (w, x, y, z) to rotation matrix (columns).
@@ -128,19 +182,28 @@ fn preprocess(
         return;
     }
     let flags = globals.counts.w;
-    let b = i * SPLAT_WORDS;
+    let entry = entries[i];
+    let instance_index = entry.y & 0xffffu;
+    if (instance_index >= arrayLength(&instances)) {
+        write_culled(i);
+        return;
+    }
+    let inst = instances[instance_index];
+    if (inst.bases.z == 0u) {
+        write_culled(i);
+        return;
+    }
+    let boost = exp2(f32((entry.y >> 16u) & 0xffu) / 32.0);
+    let global = inst.bases.x + entry.x;
+    let per_page = max(globals.pages.x, 1u);
+    let rec = load_record(global / per_page, global % per_page);
+    if (!rec.ok) {
+        write_culled(i);
+        return;
+    }
+    let w = rec.w;
 
-    let obj = objects[splats[b + 3u] & 0xffffu];
-    if (obj.camera_local.w < 0.5) {
-        write_culled(i);
-        return;
-    }
-    let density = globals.style.y;
-    if (density < 1.0 && f32(hash32(i) >> 8u) >= density * 16777216.0) {
-        write_culled(i);
-        return;
-    }
-    let scale_z_opacity = unpack2x16float(splats[b + 7u]);
+    let scale_z_opacity = unpack2x16float(w[7]);
     let opacity = scale_z_opacity.y;
     // No fragment of this splat can pass the opacity cutoff.
     if (opacity < globals.style.x) {
@@ -149,11 +212,11 @@ fn preprocess(
     }
 
     let pos = vec3<f32>(
-        bitcast<f32>(splats[b]),
-        bitcast<f32>(splats[b + 1u]),
-        bitcast<f32>(splats[b + 2u]),
+        bitcast<f32>(w[0]),
+        bitcast<f32>(w[1]),
+        bitcast<f32>(w[2]),
     );
-    let model_view = globals.view * obj.model;
+    let model_view = inst.model_view;
     let t4 = model_view * vec4<f32>(pos, 1.0);
     let t = t4.xyz;
     let depth = -t.z;
@@ -165,11 +228,12 @@ fn preprocess(
     let ndc = clip.xyz / clip.w;
 
     // Covariance factor T = W * R * S, so that the view-space covariance is T * T^T.
-    let q01 = unpack2x16float(splats[b + 4u]);
-    let q23 = unpack2x16float(splats[b + 5u]);
+    let q01 = unpack2x16float(w[4]);
+    let q23 = unpack2x16float(w[5]);
     let rot = quat_to_mat3(normalize(vec4<f32>(q01.x, q01.y, q23.x, q23.y)));
-    let scale_xy = unpack2x16float(splats[b + 6u]);
-    var s = exp(vec3<f32>(scale_xy.x, scale_xy.y, scale_z_opacity.x)) * globals.shape.x;
+    let scale_xy = unpack2x16float(w[6]);
+    // Thinned (far, low-detail) splats are drawn larger to keep the coverage.
+    var s = exp(vec3<f32>(scale_xy.x, scale_xy.y, scale_z_opacity.x)) * (globals.shape.x * boost);
     // De-spike: limit each axis to (max stretch x median axis) so needle-shaped
     // splats become disc-like; surface discs (max ~ median) are untouched.
     let max_stretch = globals.shape.y;
@@ -244,14 +308,18 @@ fn preprocess(
         state = 2.0;
     }
 
-    // Colour: base (0.5 + C0 * dc) plus view-dependent SH, in object space.
-    let c01 = unpack2x16float(splats[b + 8u]);
-    let c2 = unpack2x16float(splats[b + 9u]);
+    // Colour: base (0.5 + C0 * dc) plus view-dependent SH, in asset space.
+    let c01 = unpack2x16float(w[8]);
+    let c2 = unpack2x16float(w[9]);
     var color = vec3<f32>(c01.x, c01.y, c2.x);
     let degree = globals.counts.y;
-    if (degree > 0u && has_flag(flags, FLAG_USE_SH)) {
-        let dir = normalize(pos - obj.camera_local.xyz);
-        color = color + sh_rest_color(i * globals.counts.z, degree, dir);
+    let sh_row = w[3];
+    if (degree > 0u && sh_row != NO_SH && has_flag(flags, FLAG_USE_SH)) {
+        let dir = normalize(pos - inst.camera_local.xyz);
+        color = color + sh_rest_color((inst.bases.y + sh_row) * globals.counts.z, degree, dir);
+    }
+    if (has_flag(flags, FLAG_LOD_COLORS)) {
+        color = mix(color, lod_color(entry.y >> 24u), 0.75);
     }
     color = max(color, vec3<f32>(0.0));
     if (has_flag(flags, FLAG_LINEAR_OUTPUT)) {
