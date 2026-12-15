@@ -76,9 +76,17 @@ pub fn start() {
     });
 }
 
-/// `?demo` and `?terrain=N` in the page URL load a scene at start-up.
+/// `?demo` and `?terrain=N` in the page URL load a scene at start-up;
+/// `?copies=N` gives it N copies.
 fn start_items(query: &BTreeMap<String, Vec<String>>) -> Vec<StartItem> {
     let mut items = Vec::new();
+    if let Some(n) = query
+        .get("copies")
+        .and_then(|v| v.first())
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        items.push(StartItem::Copies(n));
+    }
     if query.contains_key("demo") {
         items.push(StartItem::Demo);
     }
@@ -127,7 +135,7 @@ impl FilePicker {
             document.create_element("input").ok()?.dyn_into().ok()?;
         input.set_type("file");
         input.set_multiple(true);
-        input.set_accept(".ply,.splat");
+        input.set_accept(".ply,.splat,.sog,.zip");
         input.set_attribute("style", "display: none").ok()?;
         document.body()?.append_child(&input).ok()?;
         let chosen = input.clone();

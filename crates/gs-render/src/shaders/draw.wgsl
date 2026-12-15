@@ -1,11 +1,11 @@
-// Draw pass: one instanced quad (triangle strip, 4 vertices) per splat.
+// Draw pass: one instanced quad (triangle strip, 4 vertices) per entry of
+// the draw list, which preprocess wrote in draw order.
 //
-// * Splats: sorted back to front (`order`), premultiplied alpha blending.
-// * Points / Solid: no sorting needed; opaque with a depth buffer.
+// * Splats: back to front, premultiplied alpha blending.
+// * Points / Solid: opaque with a depth buffer (order does not matter).
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var<storage, read> projected: array<Projected>;
-@group(0) @binding(2) var<storage, read> order: array<u32>;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -36,7 +36,7 @@ fn unpack_color(p: Projected) -> vec4<f32> {
 
 @vertex
 fn vs_splat(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
-    let p = projected[order[ii]];
+    let p = projected[ii];
     if (p.center.w != 1.0) {
         return hidden();
     }

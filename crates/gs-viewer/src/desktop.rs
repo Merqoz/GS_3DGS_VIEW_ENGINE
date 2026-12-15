@@ -20,9 +20,18 @@ fn parse_args() -> Vec<StartItem> {
                     .unwrap_or(1_000_000);
                 items.push(StartItem::Terrain(n));
             }
+            Some("--copies") => {
+                let n = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(1);
+                items.push(StartItem::Copies(n));
+            }
             Some("--help") | Some("-h") => {
                 println!(
-                    "gs-viewer [--demo] [--terrain N] [FILE.ply | FILE.splat]...\n\n\
+                    "gs-viewer [--copies N] [--demo] [--terrain N] [FILE]...\n\n\
+                     FILE          .ply, .splat, .sog, a zipped SOG scene or lod-meta.json\n\
+                     --copies N    give the objects that follow N copies on a grid\n\
                      --demo        load the built-in test scene\n\
                      --terrain N   generate an N-splat landscape (performance test)"
                 );

@@ -2,7 +2,7 @@
 //! batch tools), plus the device limits and camera helpers the viewer shares.
 //! Creating a headless device blocks, so that part is native-only.
 
-use glam::{Mat4, Vec3};
+use glam::Vec3;
 
 use crate::FrameInput;
 
@@ -82,10 +82,14 @@ impl FrameInput {
         }
     }
 
-    /// Depth row for `gs_core::sort`: `depth(p) = row.xyz · p + row.w` gives the
-    /// distance in front of the camera of an object-space point under `model`.
-    pub fn depth_row(&self, model: &Mat4) -> [f32; 4] {
-        let r = (self.view * *model).row(2);
-        [-r.x, -r.y, -r.z, -r.w]
+    /// The same camera for LOD selection (`gs_core::lod`).
+    pub fn lod_view(&self) -> gs_core::lod::View {
+        gs_core::lod::View {
+            view: self.view,
+            proj: self.proj,
+            camera_position: self.camera_position,
+            height_px: self.size[1].max(1) as f32,
+            near: self.near,
+        }
     }
 }
