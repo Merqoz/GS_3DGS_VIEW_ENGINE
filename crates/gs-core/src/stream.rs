@@ -766,9 +766,9 @@ impl Streamer {
         }
     }
 
-    /// Takes in finished decodes and starts the next one. Returns the GPU
-    /// writes to make (before the next draw list is drawn).
-    pub fn update(&mut self) -> Vec<PoolWrite> {
+    /// Takes in finished decodes and, if `may_start`, starts the next one.
+    /// Returns the GPU writes to make (before the next draw list is drawn).
+    pub fn update(&mut self, may_start: bool) -> Vec<PoolWrite> {
         let mut writes = Vec::new();
         if let Some(out) = self.worker.poll() {
             self.decoding = None;
@@ -788,7 +788,7 @@ impl Streamer {
                 }
             }
         }
-        while self.decoding.is_none() && !self.worker.is_busy() {
+        while may_start && self.decoding.is_none() && !self.worker.is_busy() {
             let Some(req) = self.queue.pop_front() else {
                 break;
             };

@@ -5,6 +5,9 @@
 //! A file counts as a Gaussian model when the vertex element has
 //! `scale_0..2`, `rot_0..3` and `opacity`; otherwise it is loaded as a point
 //! cloud (positions plus `red/green/blue` or `f_dc_*` colour if present).
+//!
+//! SuperSplat's compressed PLY (`element chunk` + packed vertices, see
+//! [`read_compressed`]) is read too.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -368,17 +371,12 @@ pub fn load_ply(path: &Path, progress: &dyn Fn(f32)) -> Result<SplatCloud, LoadE
 pub fn read_ply<R: BufRead>(mut r: R, progress: &dyn Fn(f32)) -> Result<SplatCloud, LoadError> {
     let header = parse_header(&mut r)?;
 
-    if header.elements.iter().any(|e| e.name == "chunk")
-        || header
-            .elements
-            .iter()
-            .any(|e| e.props.iter().any(|p| p.name == "packed_position"))
+    if header
+        .elements
+        .iter()
+        .any(|e| e.props.iter().any(|p| p.name == "packed_position"))
     {
-        return Err(LoadError::Unsupported(
-            "this is a compressed PLY (SuperSplat / PlayCanvas). Export it as an \
-             uncompressed .ply for now; compressed support is on the roadmap"
-                .into(),
-        ));
+        return read_compressed(r, &header, progress);
     }
 
     let vertex_idx = header
@@ -508,6 +506,266 @@ fn read_ascii<R: BufRead>(
     }
     progress(1.0);
     builder.finish()
+}
+
+/// Reads one fixed-size element as rows of f32 (any scalar type).
+fn read_rows<R: Read>(r: &mut R, el: &Element, big_endian: bool) -> Result<Vec<f32>, LoadError> {
+    if el.props.iter().any(|p| p.list.is_some()) {
+        return Err(LoadError::Unsupported(format!(
+            "element '{}' has list properties",
+            el.name
+        )));
+    }
+    let stride: usize = el.props.iter().map(|p| p.ty.size()).sum();
+    let bytes = el
+        .count
+        .checked_mul(stride)
+        .ok_or_else(|| malformed(format!("element '{}' is too large", el.name)))?;
+    let mut raw = vec![0u8; bytes];
+    r.read_exact(&mut raw).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            malformed(format!("file ends inside element '{}'", el.name))
+        } else {
+            LoadError::Io(e)
+        }
+    })?;
+    let mut out = Vec::with_capacity(el.count * el.props.len());
+    for row in raw.chunks_exact(stride.max(1)) {
+        let mut at = 0;
+        for p in &el.props {
+            out.push(p.ty.read(&row[at..], big_endian));
+            at += p.ty.size();
+        }
+    }
+    Ok(out)
+}
+
+/// Reads one element of `u32` properties exactly (f32 would lose bits).
+fn read_u32_rows<R: Read>(
+    r: &mut R,
+    el: &Element,
+    big_endian: bool,
+) -> Result<Vec<u32>, LoadError> {
+    if el
+        .props
+        .iter()
+        .any(|p| p.ty != Scalar::U32 && p.ty != Scalar::I32)
+    {
+        return Err(malformed(format!(
+            "element '{}' should hold 32-bit integers",
+            el.name
+        )));
+    }
+    let mut raw = vec![0u8; el.count * el.props.len() * 4];
+    r.read_exact(&mut raw).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            malformed(format!("file ends inside element '{}'", el.name))
+        } else {
+            LoadError::Io(e)
+        }
+    })?;
+    Ok(raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| {
+            if big_endian {
+                u32::from_be_bytes(*b)
+            } else {
+                u32::from_le_bytes(*b)
+            }
+        })
+        .collect())
+}
+
+#[inline]
+fn unorm(v: u32, bits: u32) -> f32 {
+    let max = (1u32 << bits) - 1;
+    (v & max) as f32 / max as f32
+}
+
+/// 11-10-11 bit fractions (x, y, z).
+#[inline]
+fn unpack_111011(v: u32) -> [f32; 3] {
+    [unorm(v >> 21, 11), unorm(v >> 11, 10), unorm(v, 11)]
+}
+
+/// "Largest of four" quaternion: 2 bits name the largest component of
+/// `(w, x, y, z)`, the other three follow in order as 10-bit values.
+fn unpack_rotation(v: u32) -> [f32; 4] {
+    let a = (unorm(v >> 20, 10) - 0.5) * std::f32::consts::SQRT_2;
+    let b = (unorm(v >> 10, 10) - 0.5) * std::f32::consts::SQRT_2;
+    let c = (unorm(v, 10) - 0.5) * std::f32::consts::SQRT_2;
+    let m = (1.0 - (a * a + b * b + c * c)).max(0.0).sqrt();
+    match v >> 30 {
+        0 => [m, a, b, c],
+        1 => [a, m, b, c],
+        2 => [a, b, m, c],
+        _ => [a, b, c, m],
+    }
+}
+
+/// Reads SuperSplat's compressed PLY: splats in chunks of 256, each chunk
+/// with min/max position, log-scale (and colour) ranges; per splat 32-bit
+/// packed position (11-10-11), rotation (2-10-10-10), log-scale (11-10-11)
+/// and colour + opacity (8-8-8-8); optionally `element sh` with 8-bit SH
+/// coefficients. Decoded the way the PlayCanvas engine does.
+fn read_compressed<R: Read>(
+    mut r: R,
+    header: &Header,
+    progress: &dyn Fn(f32),
+) -> Result<SplatCloud, LoadError> {
+    let big_endian = match header.format {
+        Format::BinaryLe => false,
+        Format::BinaryBe => true,
+        Format::Ascii => {
+            return Err(LoadError::Unsupported(
+                "compressed PLY must be binary".into(),
+            ));
+        }
+    };
+    let find = |name: &str| header.elements.iter().position(|e| e.name == name);
+    let (Some(chunk_idx), Some(vertex_idx)) = (find("chunk"), find("vertex")) else {
+        return Err(malformed(
+            "compressed PLY needs 'chunk' and 'vertex' elements",
+        ));
+    };
+    let sh_idx = find("sh");
+    let mut chunk_rows = None;
+    let mut vertex_rows = None;
+    let mut sh_rows = None;
+    for (i, el) in header.elements.iter().enumerate() {
+        if i == vertex_idx {
+            vertex_rows = Some(read_u32_rows(&mut r, el, big_endian)?);
+        } else if i == chunk_idx || Some(i) == sh_idx {
+            let rows = read_rows(&mut r, el, big_endian)?;
+            if i == chunk_idx {
+                chunk_rows = Some(rows);
+            } else {
+                sh_rows = Some(rows);
+            }
+        } else {
+            read_rows(&mut r, el, big_endian)?; // skipped
+        }
+    }
+    let (Some(chunks), Some(packed)) = (chunk_rows, vertex_rows) else {
+        return Err(malformed("compressed PLY is incomplete"));
+    };
+    progress(0.3);
+
+    let chunk_el = &header.elements[chunk_idx];
+    let vertex_el = &header.elements[vertex_idx];
+    let cprop = |name: &str| chunk_el.props.iter().position(|p| p.name == name);
+    let cprops = |names: [&str; 3]| -> Option<[usize; 3]> {
+        Some([cprop(names[0])?, cprop(names[1])?, cprop(names[2])?])
+    };
+    let need = |v: Option<[usize; 3]>, what: &str| {
+        v.ok_or_else(|| malformed(format!("compressed PLY chunk has no {what}")))
+    };
+    let pmin = need(cprops(["min_x", "min_y", "min_z"]), "min_x/y/z")?;
+    let pmax = need(cprops(["max_x", "max_y", "max_z"]), "max_x/y/z")?;
+    let smin = need(
+        cprops(["min_scale_x", "min_scale_y", "min_scale_z"]),
+        "min_scale",
+    )?;
+    let smax = need(
+        cprops(["max_scale_x", "max_scale_y", "max_scale_z"]),
+        "max_scale",
+    )?;
+    let cmin = cprops(["min_r", "min_g", "min_b"]);
+    let cmax = cprops(["max_r", "max_g", "max_b"]);
+    let vprop = |name: &str| {
+        vertex_el
+            .props
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(|| malformed(format!("compressed PLY vertex has no {name}")))
+    };
+    let [ip, ir, is, ic] = [
+        vprop("packed_position")?,
+        vprop("packed_rotation")?,
+        vprop("packed_scale")?,
+        vprop("packed_color")?,
+    ];
+    let n = vertex_el.count;
+    let per_vertex = vertex_el.props.len();
+    let per_chunk = chunk_el.props.len();
+    if chunk_el.count * 256 < n {
+        return Err(malformed(format!(
+            "{} chunks for {n} splats (256 per chunk)",
+            chunk_el.count
+        )));
+    }
+
+    // SH: f_rest_0.. as 8-bit values, channel-major like an ordinary PLY.
+    let (sh_per_channel, sh_cols) = match (sh_idx, &sh_rows) {
+        (Some(k), Some(_)) => {
+            let el = &header.elements[k];
+            if el.count != n {
+                return Err(malformed("compressed PLY: 'sh' and 'vertex' counts differ"));
+            }
+            let mut cols = Vec::new();
+            while let Some(c) = el
+                .props
+                .iter()
+                .position(|p| p.name == format!("f_rest_{}", cols.len()))
+            {
+                cols.push(c);
+            }
+            (cols.len() / 3, cols)
+        }
+        _ => (0, Vec::new()),
+    };
+    let sh_stride = sh_idx.map_or(0, |k| header.elements[k].props.len());
+    let degree = sh::degree_for_rest_coeffs(sh_per_channel);
+    let keep = sh::rest_coeffs(degree);
+
+    let mut cloud = SplatCloud {
+        kind: CloudKind::Gaussian,
+        positions: Vec::with_capacity(n),
+        log_scales: Vec::with_capacity(n),
+        rotations: Vec::with_capacity(n),
+        opacities: Vec::with_capacity(n),
+        colors: Vec::with_capacity(n),
+        sh_degree: degree,
+        sh_rest: Vec::with_capacity(n * keep * 3),
+    };
+    let lerp = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
+    for i in 0..n {
+        let c = &chunks[(i / 256) * per_chunk..(i / 256 + 1) * per_chunk];
+        let v = &packed[i * per_vertex..(i + 1) * per_vertex];
+        let t = unpack_111011(v[ip]);
+        cloud
+            .positions
+            .push(std::array::from_fn(|k| lerp(c[pmin[k]], c[pmax[k]], t[k])));
+        let t = unpack_111011(v[is]);
+        cloud
+            .log_scales
+            .push(std::array::from_fn(|k| lerp(c[smin[k]], c[smax[k]], t[k])));
+        cloud.rotations.push(normalize_quat(unpack_rotation(v[ir])));
+        let col = v[ic];
+        let t = [unorm(col >> 24, 8), unorm(col >> 16, 8), unorm(col >> 8, 8)];
+        cloud.colors.push(match (cmin, cmax) {
+            (Some(lo), Some(hi)) => std::array::from_fn(|k| lerp(c[lo[k]], c[hi[k]], t[k])),
+            _ => t,
+        });
+        cloud.opacities.push(unorm(col, 8));
+        if let Some(rows) = &sh_rows {
+            let row = &rows[i * sh_stride..(i + 1) * sh_stride];
+            for k in 0..keep {
+                for ch in 0..3 {
+                    let q = row[sh_cols[ch * sh_per_channel + k]];
+                    cloud.sh_rest.push(q * (8.0 / 255.0) - 4.0);
+                }
+            }
+        }
+        if i % 65536 == 0 {
+            progress(0.3 + 0.7 * i as f32 / n.max(1) as f32);
+        }
+    }
+    progress(1.0);
+    cloud.validate().map_err(malformed)?;
+    Ok(cloud)
 }
 
 /// Writes a cloud in the standard 3DGS binary PLY layout (the same layout
@@ -658,10 +916,92 @@ mod tests {
     }
 
     #[test]
-    fn compressed_ply_gives_a_clear_message() {
-        let text = "ply\nformat binary_little_endian 1.0\nelement chunk 1\n\
-            property float min_x\nelement vertex 1\nproperty uint packed_position\nend_header\n";
-        let err = read_ply(text.as_bytes(), &|_| {}).unwrap_err();
-        assert!(err.to_string().contains("compressed"), "{err}");
+    fn compressed_ply_decodes_like_playcanvas() {
+        // One chunk, two splats; positions span x 0..2, y -1..1, z 10..12.
+        let mut data = b"ply\nformat binary_little_endian 1.0\nelement chunk 1\n".to_vec();
+        for name in [
+            "min_x",
+            "min_y",
+            "min_z",
+            "max_x",
+            "max_y",
+            "max_z",
+            "min_scale_x",
+            "min_scale_y",
+            "min_scale_z",
+            "max_scale_x",
+            "max_scale_y",
+            "max_scale_z",
+            "min_r",
+            "min_g",
+            "min_b",
+            "max_r",
+            "max_g",
+            "max_b",
+        ] {
+            data.extend_from_slice(format!("property float {name}\n").as_bytes());
+        }
+        data.extend_from_slice(
+            b"element vertex 2\nproperty uint packed_position\nproperty uint packed_rotation\n\
+              property uint packed_scale\nproperty uint packed_color\n\
+              element sh 2\nproperty uchar f_rest_0\nproperty uchar f_rest_1\n\
+              property uchar f_rest_2\nproperty uchar f_rest_3\nproperty uchar f_rest_4\n\
+              property uchar f_rest_5\nproperty uchar f_rest_6\nproperty uchar f_rest_7\n\
+              property uchar f_rest_8\nend_header\n",
+        );
+        let chunk: [f32; 18] = [
+            0.0, -1.0, 10.0, 2.0, 1.0, 12.0, -4.0, -4.0, -4.0, -2.0, -2.0, -2.0, 0.0, 0.0, 0.0,
+            1.0, 1.0, 1.0,
+        ];
+        for v in chunk {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        // Splat 0: position at the max corner, identity rotation (w largest,
+        // x = y = z = 0 -> 512/1023 ~ 0), scale at min, white, opacity 255.
+        let mid = 512u32;
+        let rot0 = (mid << 20) | (mid << 10) | mid; // largest = w (0)
+        // Splat 1: position at the min corner, rotation with x largest:
+        // (w, y, z) = 0 -> x = 1 (a 180-degree turn about x).
+        let rot1 = (1u32 << 30) | (mid << 20) | (mid << 10) | mid;
+        for (pos, rot, scale, color) in [
+            (u32::MAX, rot0, 0u32, 0xffff_ffffu32),
+            (0u32, rot1, u32::MAX, 0x0000_0080u32),
+        ] {
+            for w in [pos, rot, scale, color] {
+                data.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        data.extend_from_slice(&[255, 0, 128, 0, 0, 0, 0, 0, 0]); // splat 0
+        data.extend_from_slice(&[0; 9]); // splat 1
+        let c = read_ply(&data[..], &|_| {}).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.kind, CloudKind::Gaussian);
+        let close = |a: f32, b: f32| (a - b).abs() < 2e-3;
+        assert!(
+            c.positions[0]
+                .iter()
+                .zip([2.0, 1.0, 12.0])
+                .all(|(&a, b)| close(a, b))
+        );
+        assert!(
+            c.positions[1]
+                .iter()
+                .zip([0.0, -1.0, 10.0])
+                .all(|(&a, b)| close(a, b))
+        );
+        assert!(c.log_scales[0].iter().all(|&s| close(s, -4.0)));
+        assert!(c.log_scales[1].iter().all(|&s| close(s, -2.0)));
+        assert!(close(c.rotations[0][0].abs(), 1.0), "{:?}", c.rotations[0]);
+        assert!(close(c.rotations[1][1].abs(), 1.0), "{:?}", c.rotations[1]);
+        assert!(c.colors[0].iter().all(|&v| close(v, 1.0)));
+        assert!(c.colors[1].iter().all(|&v| close(v, 0.0)));
+        assert!(close(c.opacities[0], 1.0) && close(c.opacities[1], 128.0 / 255.0));
+        // SH degree 1: 3 coefficients per channel, file layout channel-major
+        // (f_rest_0..2 = red); ours interleaves RGB per coefficient.
+        assert_eq!(c.sh_degree, 1);
+        let sh0 = c.sh_rest_of(0);
+        assert!(close(sh0[0], 4.0)); // red, coefficient 0: 255 -> +4
+        assert!(close(sh0[3], -4.0)); // red, coefficient 1: 0 -> -4
+        assert!((sh0[6] - 0.0157).abs() < 1e-3); // red, coefficient 2: 128
     }
 }

@@ -29,26 +29,43 @@ pub struct LodNode {
     /// Bounding-sphere centre and radius (from `bounds`).
     pub center: Vec3,
     pub radius: f32,
-    /// Largest face area of the bounds: the visible area of mostly flat content.
+    /// Largest face area of the bounds: the visible area of mostly flat
+    /// content seen face-on (used when the view direction is unknown).
     pub area: f32,
+    /// Face areas of the bounds, `[yz, xz, xy]` (see [`LodNode::area_from`]).
+    pub face_areas: [f32; 3],
+    /// Lines and planes of splats still cover some area on screen.
+    pub area_floor: f32,
 }
 
 impl LodNode {
     pub fn new(bounds: Aabb, children: Option<[u32; 2]>) -> Self {
         let s = bounds.size().max(Vec3::splat(1e-6));
         let radius = bounds.radius().max(1e-6);
-        // Lines and planes of splats still cover some area on screen.
-        let area = (s.x * s.y)
-            .max(s.y * s.z)
-            .max(s.x * s.z)
-            .max(0.05 * radius * radius);
+        let area_floor = 0.05 * radius * radius;
+        let face_areas = [s.y * s.z, s.x * s.z, s.x * s.y];
+        let area = face_areas[0]
+            .max(face_areas[1])
+            .max(face_areas[2])
+            .max(area_floor);
         Self {
             bounds,
             children,
             center: bounds.center(),
             radius,
             area,
+            face_areas,
+            area_floor,
         }
+    }
+
+    /// Area of the bounds as seen along the unit direction `dir`: a box's
+    /// outline covers `|dir.x|·yz + |dir.y|·xz + |dir.z|·xy`. Ground seen at
+    /// a grazing angle covers far fewer pixels than seen from above.
+    #[inline]
+    pub fn area_from(&self, dir: Vec3) -> f32 {
+        let f = self.face_areas;
+        (dir.x.abs() * f[0] + dir.y.abs() * f[1] + dir.z.abs() * f[2]).max(self.area_floor)
     }
 }
 

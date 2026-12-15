@@ -40,13 +40,22 @@ fn vs_splat(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     if (p.center.w != 1.0) {
         return hidden();
     }
-    let uv = corner(vi);
+    let color = unpack_color(p);
+    // Faint splats fade below 1/255 before the quad edge: shrink the quad to
+    // where alpha * exp(-4 u^2) >= 1/255 (as PlayCanvas does). The same pixels
+    // are drawn at a fraction of the fill rate.
+    let visible = 255.0 * color.a;
+    if (visible <= 1.0) {
+        return hidden();
+    }
+    let reach = min(1.0, 0.5 * sqrt(log(visible)));
+    let uv = corner(vi) * reach;
     let a1 = unpack2x16float(p.packed.x);
     let a2 = unpack2x16float(p.packed.y);
     var o: VsOut;
     o.position = vec4<f32>(p.center.xy + uv.x * a1 + uv.y * a2, p.center.z, 1.0);
     o.uv = uv;
-    o.color = unpack_color(p);
+    o.color = color;
     return o;
 }
 

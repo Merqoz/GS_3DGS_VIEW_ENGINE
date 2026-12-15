@@ -15,18 +15,25 @@ with WebGPU; see [In the browser](#in-the-browser).
 
 What works today:
 
-- **Formats:** 3DGS `.ply` (binary or ASCII, SH degree 0–3), plain coloured point-cloud `.ply`,
-  antimatter15 `.splat`, and PlayCanvas **SOG** (version 2 and 3, as a `.sog` bundle, a zip or a
-  folder) including **Streamed SOG** scenes with their level-of-detail tree (`lod-meta.json`,
-  e.g. SuperSplat / splat-transform LOD exports). Load several files at once; each becomes an
+- **Formats:** 3DGS `.ply` (binary or ASCII, SH degree 0–3), SuperSplat's **compressed `.ply`**,
+  plain coloured point-cloud `.ply`, antimatter15 `.splat`, and PlayCanvas **SOG** (version 2
+  and 3, as a `.sog` bundle, a zip or a folder) including **Streamed SOG** scenes with their
+  level-of-detail tree (`lod-meta.json`, e.g. SuperSplat / splat-transform LOD exports). Load several files at once; each becomes an
   object with its own transform, visibility and up axis.
 - **Copies (instances):** give any object a grid of copies, from 1 to 10,000. Copies share one
   set of splat data on the GPU, so 500 copies of a 9-million-splat scan cost the same memory as
   one.
 - **Level of detail with a splat budget:** every frame, each copy picks the detail its screen
   size needs from the scene's LOD tree (or by thinning, for plain PLY files), and one budget
-  (2.5 million splats by default) is shared by everything in view. Near copies get the detail
-  first; copies outside the view cost nothing. *Colour by detail level* shows the choice.
+  (4 million splats by default, 2 million in the browser) is shared by everything in view.
+  Copies outside the view cost nothing. *Colour by detail level* shows the choice.
+- **Close-up priority:** within an object's *close-up distance* (a tenth of its size by default)
+  the detail goes first to what is nearest, so whatever you fly up to is drawn at its finest,
+  and the far background and sky are thinned first when the budget is tight.
+- **Smooth to move around:** the camera eases into every orbit, pan, zoom and fly move. While it
+  moves, the viewer draws a share of the budget sized to hold a target frame rate (30 FPS by
+  default) and brings back the full detail as soon as it stops. A still frame is drawn once:
+  hovering or using the side panel does not redraw the splats.
 - **Finest detail up close (streaming):** a Streamed SOG scene loads only the levels that fit
   *Load SOG scenes up to* (10M splats by default). The finer levels stay in the file and are
   streamed in, piece by piece (one piece = one leaf of the LOD tree), only for the parts of the
@@ -37,9 +44,9 @@ What works today:
 - **Crop to the main area:** per object, draw only the splats inside a box. Scans usually carry
   a sky dome and stray splats around the site, which add up once an object is repeated.
 - **Display modes:** Gaussian splats, Solid (opaque discs, depth-tested) and Point cloud.
-- **Point cloud while moving (`M`):** while the camera moves the view switches to points (no
-  sorting needed), and back to splats the moment you stop and the sort for the new view is
-  ready. Built for integrated GPUs like the Intel HD 620.
+- **Point cloud while moving (`M`, off by default):** while the camera moves the view switches
+  to points (no sorting needed), and back to splats the moment you stop and the sort for the
+  new view is ready.
 
   ![While moving, the view shows the point cloud](docs/viewer-moving-points.png)
 
@@ -103,9 +110,10 @@ Differences from the desktop app:
   of each frame while you move. On big scenes, **M** (point cloud while moving) keeps it smooth.
 - Files up to 1.5 GB (the browser's memory limit for WebAssembly is 4 GB, and the file and the
   parsed scene are both held in it). Use the desktop app for bigger scenes.
-- Streaming the finest levels decodes each piece of the file on the page's thread, so the view
-  pauses briefly (about 0.2 s per chunk) while new detail comes in. The desktop app decodes in
-  the background and reads the pieces straight from the file on disk.
+- Streaming the finest levels decodes each piece of the file on the page's thread, so it waits
+  until the camera stops and then pauses briefly (about 0.2 s per chunk) while new detail comes
+  in. The desktop app decodes in the background, several images at once, and reads the pieces
+  straight from the file on disk.
 - No screenshot button yet.
 
 To build and serve it locally:
@@ -202,7 +210,7 @@ cargo run --release -p gs-core --example lod_bench -- scene.zip --copies 500
 3. GPU radix sort and compaction (the browser sorts on its only thread); time the GPU per stage
 4. Streaming: ~~load the finest LOD levels on demand, near the camera, into a GPU block pool~~;
    decode in a Web Worker in the browser; a LOD tree for large PLY files; an offline baker
-5. ~~Web build (WASM + WebGPU) on GitHub Pages~~; SPZ, SuperSplat compressed PLY and glTF
+5. ~~Web build (WASM + WebGPU) on GitHub Pages~~; ~~SuperSplat compressed PLY~~; SPZ and glTF
    `KHR_gaussian_splatting` import
 6. Editing (lasso, export) and LAS/LAZ point clouds
 
